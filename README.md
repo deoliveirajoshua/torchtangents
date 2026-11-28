@@ -31,7 +31,7 @@ pip install -e .
 
 For running PyTorch-vs-JAX parity tests or benchmarks, see the **[Developer & Benchmark Installation Guide](DEVELOPER_INSTALL.md)**.
 
-**Requirements:** Python >= 3.9, PyTorch >= 2.2, NumPy>=1.20
+**Requirements:** Python >= 3.9, PyTorch >= 2.2, NumPy >= 1.20
 
 ---
 
