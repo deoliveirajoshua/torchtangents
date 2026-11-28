@@ -11,8 +11,6 @@
 
 > **News:** Accepted for presentation at the **NeurIPS 2026 Workshop on Optimization for Machine Learning (OPT 2026)** — [*TorchTangents: An Accessible Bridge for Architecture-Preconditioned Optimizers*](https://neurips.cc/virtual/2026/161547) ([OpenReview](https://openreview.net/group?id=NeurIPS.cc/2026/Workshop/OPT)).
 
-**TorchTangents** (`torchtangents`) is a **PyTorch-native** port of Google's JAX-native [Neural Tangents](https://github.com/google/neural-tangents) library. It lets you build, lift, and analyze deep neural networks in standard PyTorch while extracting their exact infinite-width **Neural Network Gaussian Process (NNGP)** and **Neural Tangent Kernel (NTK)** in closed form.
-
 **TorchTangents** (`torchtangents`) is a **PyTorch-native** library for exact infinite-width NNGP and NTK computation. Designed as an actively maintained PyTorch successor to Google's archived JAX [neural-tangents](https://github.com/google/neural-tangents), it lifts standard `torch.nn.Module` networks into closed-form, autograd-compatible kernels without architectural rewrites. `torchtangents` delivers fast eager-mode or compiled evaluation for both general NTK research and architecture-preconditioned optimization.
 
 ---
