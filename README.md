@@ -288,14 +288,14 @@ Under compiled execution, `TorchTangents` with `torch.compile` delivers `1.8–3
 
 ## Citation
 
-If you use `torchtangents` in academic work, please cite:
+If you use `torchtangents` in your research, please cite our NeurIPS 2026 OPT Workshop paper:
 
 ```bibtex
-@software{torchtangents2026,
-  title        = {torchtangents: Infinite-width neural networks and NTKs in PyTorch},
-  author       = {Joshua DeOliveira},
-  year         = {2026},
-  url          = {https://github.com/deoliveirajoshua/torchtangents}
+@inproceedings{deoliveira2026torchtangents,
+  title={torchtangents: Neural Tangent Kernels in PyTorch},
+  author={DeOliveira, Joshua and Rundensteiner, Elke},
+  booktitle={NeurIPS 2026 Workshop on Optimization for Machine Learning (OPT)},
+  year={2026}
 }
 ```
 
