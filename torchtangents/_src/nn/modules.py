@@ -425,6 +425,7 @@ class Linear(nn.Linear, StaxModuleMixin):
 
     def inf_kernel(self, x1, x2=None, get=None, **kwargs):
         from torchtangents import stax
+        from ..utils.kernel import _get_layer_kernel_recorder, conversion_config
         has_w = bool(self.weight.requires_grad)
         has_b = bool(self.bias is not None and self.bias.requires_grad)
         stax_lin = stax.Linear(
@@ -436,9 +437,27 @@ class Linear(nn.Linear, StaxModuleMixin):
             has_trainable_weight=has_w,
             has_trainable_bias=has_b,
         )
+        is_k_in = isinstance(x1, Kernel) and x2 is None
         if not isinstance(x1, Kernel) and hasattr(x1, 'ndim') and x1.ndim >= 3 and 'channel_axis' not in kwargs:
             kwargs['channel_axis'] = self.channel_axis
-        return stax_lin.kernel_fn(x1, x2, get=get, **kwargs)
+        k_out = stax_lin.kernel_fn(x1, x2, get=get, **kwargs)
+        if is_k_in and get is None and isinstance(k_out, Kernel):
+            if x1._extra_channel_axes:
+                k_out = k_out.replace(_extra_channel_axes=x1._extra_channel_axes)
+            rec = _get_layer_kernel_recorder()
+            if rec is not None and (has_w or has_b):
+                with conversion_config(parameterization=self.parameterization):
+                    k_out = rec(
+                        'linear',
+                        x1,
+                        k_out,
+                        weight=self.weight,
+                        bias=self.bias,
+                        fan_in=self.in_features,
+                        W_std=self.W_std,
+                        b_std=self.b_std,
+                    )
+        return k_out
 
     def forward(self, x, **kwargs):
         if isinstance(x, Kernel):
@@ -758,7 +777,16 @@ class RMSNorm(_RMSNormBase, StaxModuleMixin):
                 parameterization=self.parameterization,
                 has_trainable_weight=has_w,
             )
-            return rn.kernel_fn(k_in, get=get, **kwargs)
+            k_out = rn.kernel_fn(k_in, get=get, **kwargs)
+            if get is None and isinstance(k_out, Kernel):
+                if x1._extra_channel_axes:
+                    k_out = k_out.replace(_extra_channel_axes=x1._extra_channel_axes)
+                from ..utils.kernel import _get_layer_kernel_recorder, conversion_config
+                rec = _get_layer_kernel_recorder()
+                if rec is not None and has_w:
+                    with conversion_config(parameterization=self.parameterization):
+                        k_out = rec('rms_norm', k_in, k_out, weight=self.weight, bias=None, fan_in=1.0, W_std=self.W_std, b_std=None)
+            return k_out
         k_in = Kernel.from_inputs(
             x1,
             x2,
@@ -1178,3 +1206,219 @@ class FanInSum(nn.Module, StaxModuleMixin):
     def forward(self, inputs, **kwargs):
         if any(isinstance(i, Kernel) for i in inputs): return self.inf_kernel(inputs, **kwargs)
         return sum(inputs)
+
+
+class FanInProd(nn.Module, StaxModuleMixin):
+    def __init__(self):
+        super().__init__()
+        from torchtangents import stax
+        self.setup_stax_module(stax.FanInProd(), register_params=False)
+
+    def forward(self, inputs, **kwargs):
+        if any(isinstance(i, Kernel) for i in inputs):
+            return self.inf_kernel(inputs, **kwargs)
+        res = inputs[0]
+        for inp in inputs[1:]:
+            res = res * inp
+        return res
+
+
+class FanInConcat(nn.Module, StaxModuleMixin):
+    def __init__(self, axis: int = -1):
+        super().__init__()
+        self.axis = axis
+        from torchtangents import stax
+        self.setup_stax_module(stax.FanInConcat(axis=axis), register_params=False)
+
+    def forward(self, inputs, **kwargs):
+        if any(isinstance(i, Kernel) for i in inputs):
+            return self.inf_kernel(inputs, **kwargs)
+        return torch.cat(list(inputs), dim=self.axis)
+
+
+class Polynomial(nn.Module, StaxModuleMixin):
+    def __init__(self, coef: Sequence[float]):
+        super().__init__()
+        self.coef = tuple(float(c) for c in coef)
+        from torchtangents import stax
+        self.setup_stax_module(stax.Polynomial(self.coef), register_params=False)
+
+    def forward(self, x, **kwargs):
+        if isinstance(x, Kernel):
+            return self.inf_kernel(x, **kwargs)
+        if len(self.coef) == 0:
+            return torch.zeros_like(x)
+        res = torch.full_like(x, self.coef[-1])
+        for c in reversed(self.coef[:-1]):
+            res = res * x + c
+        return res
+
+
+class RectifiedMonomial(nn.Module, StaxModuleMixin):
+    def __init__(self, degree: int):
+        super().__init__()
+        self.degree = int(degree)
+        from torchtangents import stax
+        self.setup_stax_module(stax.RectifiedMonomial(self.degree), register_params=False)
+
+    def forward(self, x, **kwargs):
+        if isinstance(x, Kernel):
+            return self.inf_kernel(x, **kwargs)
+        if self.degree == 0:
+            return (x >= 0).to(x.dtype)
+        return F.relu(x) ** self.degree
+
+
+class ReLUSquared(RectifiedMonomial):
+    def __init__(self):
+        super().__init__(2)
+
+    def forward(self, x, **kwargs):
+        if isinstance(x, Kernel):
+            return self.inf_kernel(x, **kwargs)
+        return F.relu(x).square()
+
+
+class RoPE(nn.Module, StaxModuleMixin):
+    """Rotary Position Embedding (`RoPE`) module supporting both finite tensors and `Kernel`s."""
+
+    def __init__(self, dim: int, theta: float = 10000.0, interleaved: bool = False):
+        super().__init__()
+        if dim % 2 != 0:
+            raise ValueError(f"RoPE requires an even channel dimension, got {dim}.")
+        self.dim = int(dim)
+        self.theta = float(theta)
+        self.interleaved = bool(interleaved)
+        from torchtangents import stax
+        self.setup_stax_module(
+            stax.RoPE(theta=self.theta, interleaved=self.interleaved, batch_axis=0, channel_axis=-1),
+            input_shape=(1, 1, self.dim),
+            register_params=False,
+        )
+
+    def inf_kernel(self, x1, x2=None, get=None, **kwargs):
+        from torchtangents import stax
+        if isinstance(x1, Kernel) and x2 is None:
+            rope_stax = stax.RoPE(
+                theta=self.theta,
+                interleaved=self.interleaved,
+                batch_axis=x1.batch_axis,
+                channel_axis=x1.channel_axis,
+            )
+            k_out = rope_stax.kernel_fn(x1, get=get, **kwargs)
+            if isinstance(k_out, Kernel) and x1._extra_channel_axes:
+                k_out = k_out.replace(_extra_channel_axes=x1._extra_channel_axes)
+            return k_out
+        compute_ntk = (get is None) or (get == 'ntk') or (isinstance(get, (tuple, list)) and 'ntk' in get)
+        k_in = Kernel.from_inputs(
+            x1,
+            x2,
+            compute_ntk=compute_ntk,
+            channel_axis=kwargs.pop('channel_axis', -1),
+            **kwargs,
+        ).replace(is_gaussian=True)
+        return self.inf_kernel(k_in, get=get)
+
+    def forward(self, x, **kwargs):
+        if isinstance(x, Kernel):
+            return self.inf_kernel(x, **kwargs)
+        return self.apply_fn((), x, **kwargs)
+
+
+RotaryEmbedding = RoPE
+
+
+class SwiGLU(nn.Module, StaxModuleMixin):
+    """SwiGLU gated MLP module `down_proj(SiLU(gate_proj(x)) * up_proj(x))`."""
+
+    def __init__(
+        self,
+        in_features: int,
+        hidden_features: Optional[int] = None,
+        out_features: Optional[int] = None,
+        bias: bool = False,
+        W_std: float = 1.0,
+        b_std: Optional[float] = 0.0,
+        parameterization: str = 'ntk',
+    ):
+        super().__init__()
+        eff_hidden = int(in_features if hidden_features is None else hidden_features)
+        eff_out = int(in_features if out_features is None else out_features)
+        if bias is False:
+            eff_b_std = None
+        elif bias is True and b_std is None:
+            eff_b_std = 1.0
+        else:
+            eff_b_std = b_std
+
+        self.in_features = int(in_features)
+        self.hidden_features = eff_hidden
+        self.out_features = eff_out
+        self.W_std = W_std
+        self.b_std = eff_b_std
+        self.parameterization = parameterization
+
+        self.gate_proj = Linear(
+            self.in_features,
+            self.hidden_features,
+            W_std=W_std,
+            b_std=eff_b_std,
+            parameterization=parameterization,
+            bias=bias,
+            channel_axis=-1,
+        )
+        self.up_proj = Linear(
+            self.in_features,
+            self.hidden_features,
+            W_std=W_std,
+            b_std=eff_b_std,
+            parameterization=parameterization,
+            bias=bias,
+            channel_axis=-1,
+        )
+        self.down_proj = Linear(
+            self.hidden_features,
+            self.out_features,
+            W_std=W_std,
+            b_std=eff_b_std,
+            parameterization=parameterization,
+            bias=bias,
+            channel_axis=-1,
+        )
+        self.act = SiLU()
+
+        from torchtangents import stax
+        self.setup_stax_module(
+            stax.SwiGLU(
+                self.out_features,
+                hidden_dim=self.hidden_features,
+                W_std=W_std,
+                b_std=eff_b_std,
+                parameterization=parameterization,
+                channel_axis=-1,
+            ),
+            input_shape=(self.in_features,),
+            register_params=False,
+        )
+
+    def inf_kernel(self, x1, x2=None, get=None, **kwargs):
+        from torchtangents import stax
+        if isinstance(x1, Kernel) and x2 is None:
+            k_gate = self.act(self.gate_proj(x1))
+            k_up = self.up_proj(x1)
+            k_out = self.down_proj(k_gate * k_up)
+            return stax.Identity().kernel_fn(k_out, get=get) if get is not None else k_out
+        compute_ntk = (get is None) or (get == 'ntk') or (isinstance(get, (tuple, list)) and 'ntk' in get)
+        k_in = Kernel.from_inputs(
+            x1,
+            x2,
+            compute_ntk=compute_ntk,
+            channel_axis=kwargs.pop('channel_axis', -1),
+            **kwargs,
+        )
+        return self.inf_kernel(k_in, get=get)
+
+    def forward(self, x, **kwargs):
+        if isinstance(x, Kernel):
+            return self.inf_kernel(x, **kwargs)
+        return self.down_proj(self.act(self.gate_proj(x)) * self.up_proj(x))

@@ -27,6 +27,7 @@ from ._src.stax.elementwise import (
     Rbf,
     RectifiedMonomial, 
     ReLU,
+    ReLUSquared,
     Sigmoid_like,
     Sign,
     SiLU,
@@ -52,6 +53,9 @@ from ._src.stax.linear import (
     ImageResize,
     LayerNorm,
     RMSNorm,
+    RoPE,
+    RotaryEmbedding,
+    SwiGLU,
 )
 
 # Pooling Layers (Separated in torchtangents)

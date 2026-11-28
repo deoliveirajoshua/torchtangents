@@ -194,6 +194,33 @@ def _combine_kernels_sum(k1: 'Kernel', k2: 'Kernel') -> 'Kernel':
         )
 
 
+def _slice_tensor_spatial_to_ref(
+    t_base: torch.Tensor,
+    ref_k: 'Kernel',
+    b_ax: int,
+    c_ax: int,
+    extra_c: tuple[int, ...],
+    had_full_rank: bool,
+) -> Optional[torch.Tensor]:
+    ref_sp2 = [
+        ref_k.shape2[i]
+        for i in range(len(ref_k.shape2))
+        if i not in (ref_k.batch_axis, ref_k.channel_axis, *extra_c)
+    ]
+    base_sp_axes = [i for i in range(t_base.ndim) if i not in (b_ax % t_base.ndim, c_ax % t_base.ndim)]
+    if len(base_sp_axes) != len(ref_sp2):
+        return None
+    sl = [slice(None)] * t_base.ndim
+    changed = False
+    for ax_b, sz2 in zip(base_sp_axes, ref_sp2):
+        if t_base.shape[ax_b] > sz2:
+            sl[ax_b] = slice(0, sz2)
+            changed = True
+        elif t_base.shape[ax_b] < sz2:
+            return None
+    return t_base[tuple(sl)] if changed else None
+
+
 def _tensor_to_matching_kernel(t: torch.Tensor, ref_k: 'Kernel') -> 'Kernel':
     """Converts a deterministic Tensor or learnable `nn.Parameter` (e.g. positional
     encoding buffer, ViT `pos_embed`, `cls_token`, or RoPE `cos`/`sin`) into a
@@ -226,7 +253,11 @@ def _tensor_to_matching_kernel(t: torch.Tensor, ref_k: 'Kernel') -> 'Kernel':
 
     k_t = _inputs_to_kernel(
         t_base,
-        None,
+        (
+            None
+            if (ref_k.shape2 is None or ref_k.shape2 == ref_k.shape1)
+            else _slice_tensor_spatial_to_ref(t_base, ref_k, b_ax, c_ax, extra_c, len(t.shape) == len(ref_k.shape1))
+        ),
         diagonal_batch=ref_k.diagonal_batch,
         diagonal_spatial=ref_k.diagonal_spatial,
         compute_ntk=(ref_k.ntk is not None),
@@ -237,14 +268,19 @@ def _tensor_to_matching_kernel(t: torch.Tensor, ref_k: 'Kernel') -> 'Kernel':
     )
     k_t = k_t.replace(is_gaussian=True)
     if extra_c and len(t.shape) == len(ref_k.shape1):
-        s_t = list(ref_k.shape1)
-        s_t[ref_k.batch_axis] = t.shape[ref_k.batch_axis]
+        s_t1 = list(ref_k.shape1)
+        s_t1[ref_k.batch_axis] = t.shape[ref_k.batch_axis]
         for i in range(len(ref_k.shape1)):
             if i not in (ref_k.batch_axis, ref_k.channel_axis, *extra_c):
-                s_t[i] = t.shape[i]
+                s_t1[i] = t.shape[i]
+        s_t2 = list(s_t1)
+        if ref_k.shape2 is not None and ref_k.shape2 != ref_k.shape1:
+            for i in range(len(ref_k.shape1)):
+                if i not in (ref_k.batch_axis, ref_k.channel_axis, *extra_c):
+                    s_t2[i] = min(s_t1[i], ref_k.shape2[i])
         k_t = k_t.replace(
-            shape1=tuple(s_t),
-            shape2=tuple(s_t),
+            shape1=tuple(s_t1),
+            shape2=tuple(s_t2),
             batch_axis=ref_k.batch_axis,
             channel_axis=ref_k.channel_axis,
             _extra_channel_axes=extra_c,
@@ -481,6 +517,182 @@ class _KernelDispatchMode(TorchFunctionMode):
         return func(*args, **kwargs)
 
 
+class _ChannelSecondMoment:
+    """Symbolic channel-axis second moment `x.pow(2).mean(dim=-1, keepdim=True)` for custom RMSNorm."""
+
+    def __init__(self, source: 'Kernel', axes: tuple[int, ...], eps: float = 0.0):
+        self.source = source
+        self.axes = axes
+        self.eps = float(eps)
+
+    def _add_eps(self, other) -> '_ChannelSecondMoment':
+        if isinstance(other, (int, float)):
+            return _ChannelSecondMoment(self.source, self.axes, self.eps + float(other))
+        if isinstance(other, torch.Tensor) and other.ndim == 0:
+            return _ChannelSecondMoment(self.source, self.axes, self.eps + float(other.detach().item()))
+        raise NotImplementedError(f"Unsupported operand for channel second moment + {type(other)}")
+
+    def __add__(self, other):
+        return self._add_eps(other)
+
+    def __radd__(self, other):
+        return self._add_eps(other)
+
+    def clamp(self, min=None, max=None) -> '_ChannelSecondMoment':
+        new_eps = self.eps if min is None else builtins_max(self.eps, float(min))
+        return _ChannelSecondMoment(self.source, self.axes, new_eps)
+
+    def rsqrt(self) -> '_ChannelMomentScale':
+        return _ChannelMomentScale(self.source, self.axes, self.eps, inv=True)
+
+    def sqrt(self) -> '_ChannelMomentScale':
+        return _ChannelMomentScale(self.source, self.axes, self.eps, inv=False)
+
+    def pow(self, exponent) -> '_ChannelMomentScale':
+        exp_f = float(exponent)
+        if abs(exp_f + 0.5) < 1e-7:
+            return self.rsqrt()
+        if abs(exp_f - 0.5) < 1e-7:
+            return self.sqrt()
+        raise NotImplementedError(f"Unsupported exponent {exponent} on channel second moment.")
+
+    def __pow__(self, exponent):
+        return self.pow(exponent)
+
+    def to(self, *args, **kwargs) -> '_ChannelSecondMoment':
+        return self
+
+    def float(self) -> '_ChannelSecondMoment':
+        return self
+
+    def double(self) -> '_ChannelSecondMoment':
+        return self
+
+    def half(self) -> '_ChannelSecondMoment':
+        return self
+
+    def bfloat16(self) -> '_ChannelSecondMoment':
+        return self
+
+    def type_as(self, other) -> '_ChannelSecondMoment':
+        return self
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        if kwargs is None:
+            kwargs = {}
+        if func in (torch.add, torch.Tensor.add, torch.Tensor.__add__):
+            lhs, rhs = args[0], args[1]
+            return lhs._add_eps(rhs) if isinstance(lhs, _ChannelSecondMoment) else rhs._add_eps(lhs)
+        if func is torch.Tensor.__radd__:
+            return args[0]._add_eps(args[1])
+        if func in (torch.rsqrt, torch.Tensor.rsqrt):
+            return args[0].rsqrt()
+        if func in (torch.sqrt, torch.Tensor.sqrt):
+            return args[0].sqrt()
+        if func in (torch.pow, torch.Tensor.pow, torch.Tensor.__pow__):
+            exp = args[1] if len(args) > 1 else kwargs['exponent']
+            return args[0].pow(exp)
+        if func in (torch.clamp, torch.Tensor.clamp):
+            min_v = args[1] if len(args) > 1 else kwargs.get('min', None)
+            max_v = args[2] if len(args) > 2 else kwargs.get('max', None)
+            return args[0].clamp(min=min_v, max=max_v)
+        if func in (
+            torch.Tensor.to,
+            torch.Tensor.float,
+            torch.Tensor.double,
+            torch.Tensor.half,
+            torch.Tensor.bfloat16,
+            torch.Tensor.type_as,
+        ):
+            return args[0]
+        raise NotImplementedError(f"Channel second moment does not implement {func}.")
+
+
+builtins_max = max
+
+
+class _ChannelMomentScale:
+    """Symbolic `(mean(x^2) + eps)^{-1/2}` or `(mean(x^2) + eps)^{+1/2}` factor for custom RMSNorm."""
+
+    def __init__(self, source: 'Kernel', axes: tuple[int, ...], eps: float = 0.0, inv: bool = True):
+        self.source = source
+        self.axes = axes
+        self.eps = float(eps)
+        self.inv = bool(inv)
+
+    def reciprocal(self) -> '_ChannelMomentScale':
+        return _ChannelMomentScale(self.source, self.axes, self.eps, inv=not self.inv)
+
+    def __mul__(self, other):
+        if isinstance(other, Kernel):
+            return other.__mul__(self)
+        raise NotImplementedError(f"Unsupported operand for _ChannelMomentScale * {type(other)}")
+
+    def __rmul__(self, other):
+        if isinstance(other, Kernel):
+            return other.__mul__(self)
+        raise NotImplementedError(f"Unsupported operand for {type(other)} * _ChannelMomentScale")
+
+    def __rtruediv__(self, other):
+        if isinstance(other, Kernel):
+            return other.__truediv__(self)
+        if isinstance(other, (int, float)) and float(other) == 1.0:
+            return self.reciprocal()
+        if isinstance(other, torch.Tensor) and other.ndim == 0 and float(other.detach().item()) == 1.0:
+            return self.reciprocal()
+        raise NotImplementedError(f"Unsupported operand for {type(other)} / _ChannelMomentScale")
+
+    def to(self, *args, **kwargs) -> '_ChannelMomentScale':
+        return self
+
+    def float(self) -> '_ChannelMomentScale':
+        return self
+
+    def double(self) -> '_ChannelMomentScale':
+        return self
+
+    def half(self) -> '_ChannelMomentScale':
+        return self
+
+    def bfloat16(self) -> '_ChannelMomentScale':
+        return self
+
+    def type_as(self, other) -> '_ChannelMomentScale':
+        return self
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        if kwargs is None:
+            kwargs = {}
+        if func in (torch.mul, torch.Tensor.mul, torch.Tensor.__mul__):
+            lhs, rhs = args[0], args[1]
+            if isinstance(lhs, Kernel):
+                return lhs.__mul__(rhs)
+            if isinstance(rhs, Kernel):
+                return rhs.__mul__(lhs)
+        if func is torch.Tensor.__rmul__:
+            return args[0].__rmul__(args[1])
+        if func in (torch.div, torch.true_divide, torch.Tensor.div, torch.Tensor.__truediv__):
+            lhs, rhs = args[0], args[1]
+            if isinstance(lhs, Kernel) and isinstance(rhs, _ChannelMomentScale):
+                return lhs.__truediv__(rhs)
+            if isinstance(rhs, _ChannelMomentScale):
+                return rhs.__rtruediv__(lhs)
+        if func in (torch.reciprocal, torch.Tensor.reciprocal):
+            return args[0].reciprocal()
+        if func in (
+            torch.Tensor.to,
+            torch.Tensor.float,
+            torch.Tensor.double,
+            torch.Tensor.half,
+            torch.Tensor.bfloat16,
+            torch.Tensor.type_as,
+        ):
+            return args[0]
+        raise NotImplementedError(f"_ChannelMomentScale does not implement {func}.")
+
+
 class Kernel:
     """
     Kernel object representing infinite-width NNGP and NTK matrices.
@@ -494,7 +706,8 @@ class Kernel:
                  diagonal_batch=False, diagonal_spatial=False,
                  shape1=None, shape2=None, batch_axis=0, channel_axis=1,
                  is_height_aware=False, mask1=None, mask2=None,
-                 _extra_channel_axes: tuple[int, ...] = ()):
+                 _extra_channel_axes: tuple[int, ...] = (),
+                 _is_complex_view: bool = False):
         if isinstance(nngp, Kernel):
             nngp = nngp._raw
 
@@ -533,7 +746,11 @@ class Kernel:
         self.mask1 = mask1
         self.mask2 = mask2
         self._extra_channel_axes = tuple(_extra_channel_axes) if _extra_channel_axes else ()
+        self._is_complex_view = bool(_is_complex_view)
         self._linear_parent = None
+        self._relu_parent = None
+        self._square_parent = None
+        self._unweighted_rmsnorm = None
 
     @property
     def nngp(self) -> torch.Tensor:
@@ -556,7 +773,10 @@ class Kernel:
         return self._raw.ndim
 
     def is_floating_point(self) -> bool:
-        return True
+        return not self._is_complex_view
+
+    def is_complex(self) -> bool:
+        return bool(self._is_complex_view)
 
     def size(self, dim: Optional[int] = None):
         if self.shape1 is not None:
@@ -605,12 +825,20 @@ class Kernel:
         return f"Kernel(nngp={self._raw}, ntk={self.ntk}, cov1={self.cov1}, cov2={self.cov2})"
 
     def to(self, *args, **kwargs) -> 'Kernel':
-        return self.replace(
+        out = self.replace(
             nngp=self._raw.to(*args, **kwargs),
             ntk=self.ntk.to(*args, **kwargs) if self.ntk is not None else None,
             cov1=self.cov1.to(*args, **kwargs) if self.cov1 is not None else None,
             cov2=self.cov2.to(*args, **kwargs) if self.cov2 is not None else None,
         )
+        if self._relu_parent is not None:
+            out._relu_parent = self._relu_parent.to(*args, **kwargs)
+        if self._square_parent is not None:
+            out._square_parent = self._square_parent.to(*args, **kwargs)
+        if self._unweighted_rmsnorm is not None:
+            k_src, axes, eps = self._unweighted_rmsnorm
+            out._unweighted_rmsnorm = (k_src.to(*args, **kwargs), axes, eps)
+        return out
 
     def float(self) -> 'Kernel':
         return self.to(torch.float32)
@@ -634,20 +862,30 @@ class Kernel:
         return self.to(f'cuda:{device}' if device is not None else 'cuda')
 
     def clone(self) -> 'Kernel':
-        return self.replace(
+        out = self.replace(
             nngp=self._raw.clone(),
             ntk=self.ntk.clone() if self.ntk is not None else None,
             cov1=self.cov1.clone() if self.cov1 is not None else None,
             cov2=self.cov2.clone() if self.cov2 is not None else None,
         )
+        out._relu_parent = self._relu_parent
+        out._square_parent = self._square_parent
+        out._unweighted_rmsnorm = self._unweighted_rmsnorm
+        return out
 
     def detach(self) -> 'Kernel':
-        return self.replace(
+        out = self.replace(
             nngp=self._raw.detach(),
             ntk=self.ntk.detach() if self.ntk is not None else None,
             cov1=self.cov1.detach() if self.cov1 is not None else None,
             cov2=self.cov2.detach() if self.cov2 is not None else None,
         )
+        out._relu_parent = self._relu_parent.detach() if self._relu_parent is not None else None
+        out._square_parent = self._square_parent.detach() if self._square_parent is not None else None
+        if self._unweighted_rmsnorm is not None:
+            k_src, axes, eps = self._unweighted_rmsnorm
+            out._unweighted_rmsnorm = (k_src.detach(), axes, eps)
+        return out
 
     def __neg__(self) -> 'Kernel':
         return self
@@ -706,7 +944,111 @@ class Kernel:
     def __rsub__(self, other):
         return (-self).__add__(other)
 
+    def _apply_unweighted_rmsnorm(self, axes: tuple[int, ...], eps: float) -> 'Kernel':
+        from ... import stax as _stax
+        cfg = get_conversion_config()
+        eff_eps = float(eps) if eps and eps > 0 else torch.finfo(self.dtype).eps
+        ndim = len(self.shape1)
+        norm_axes = tuple(ax % ndim for ax in axes)
+        if (self.channel_axis % ndim) not in norm_axes:
+            norm_axes = (self.channel_axis % ndim,) + norm_axes
+        k_in = self if bool(self.is_gaussian) else self.replace(is_gaussian=True)
+        k_out = _stax.RMSNorm(
+            axis=norm_axes,
+            eps=eff_eps,
+            batch_axis=self.batch_axis,
+            channel_axis=self.channel_axis,
+            W_std=1.0,
+            parameterization=cfg.parameterization,
+            has_trainable_weight=False,
+        )(k_in)
+        if self._extra_channel_axes:
+            k_out = k_out.replace(_extra_channel_axes=self._extra_channel_axes)
+        k_out._unweighted_rmsnorm = (k_in, norm_axes, eff_eps)
+        return k_out
+
+    def pow(self, exponent) -> 'Kernel':
+        from ... import stax as _stax
+        if isinstance(exponent, torch.Tensor) and exponent.ndim == 0:
+            exponent = exponent.detach().item()
+        if not (isinstance(exponent, int) or (isinstance(exponent, float) and float(exponent).is_integer())):
+            raise NotImplementedError(f"Kernel.pow requires a non-negative integer exponent, got {exponent}.")
+        d = int(exponent)
+        if d < 0:
+            raise NotImplementedError(f"Kernel.pow requires a non-negative integer exponent, got {d}.")
+        if d == 1:
+            return self
+        if self._relu_parent is not None:
+            k_src = self._relu_parent
+            out = _stax.RectifiedMonomial(d)(k_src)
+            if self._extra_channel_axes:
+                out = out.replace(_extra_channel_axes=self._extra_channel_axes)
+            return out
+        if self.is_gaussian:
+            out = _stax.Monomial(d)(self)
+            if self._extra_channel_axes:
+                out = out.replace(_extra_channel_axes=self._extra_channel_axes)
+            if d == 2:
+                out._square_parent = self
+            return out
+        if d == 2:
+            out = _stax.Monomial(2)(self.replace(is_gaussian=True))
+            if self._extra_channel_axes:
+                out = out.replace(_extra_channel_axes=self._extra_channel_axes)
+            out._square_parent = self
+            return out
+        raise NotImplementedError(
+            "Kernel.pow is only supported on Gaussian kernels or immediately after ReLU (e.g. F.relu(x) ** k)."
+        )
+
+    def __pow__(self, exponent) -> 'Kernel':
+        return self.pow(exponent)
+
+    def square(self) -> 'Kernel':
+        return self.pow(2)
+
+    def view_as_complex(self) -> 'Kernel':
+        if self._is_complex_view:
+            return self
+        ndim_old = len(self.shape1)
+        if ndim_old < 2 or self.shape1[-1] != 2 or (ndim_old - 1) not in (self.channel_axis, *self._extra_channel_axes):
+            raise NotImplementedError(
+                f"torch.view_as_complex on Kernel requires trailing channel dim of size 2, got shape {self.shape1}."
+            )
+        rem_c = sorted(ax for ax in (self.channel_axis, *self._extra_channel_axes) if ax < ndim_old - 1)
+        if not rem_c:
+            raise NotImplementedError("torch.view_as_complex requires at least one remaining channel dimension.")
+        return self.replace(
+            shape1=self.shape1[:-1],
+            shape2=self.shape2[:-1] if self.shape2 is not None else None,
+            channel_axis=rem_c[-1],
+            _extra_channel_axes=tuple(rem_c[:-1]),
+            _is_complex_view=True,
+        )
+
+    def view_as_real(self) -> 'Kernel':
+        if not self._is_complex_view:
+            raise NotImplementedError("torch.view_as_real on Kernel requires a complex-viewed Kernel.")
+        old_ndim = len(self.shape1)
+        new_extra = tuple(sorted((*self._extra_channel_axes, self.channel_axis)))
+        return self.replace(
+            shape1=self.shape1 + (2,),
+            shape2=(self.shape2 + (2,)) if self.shape2 is not None else None,
+            channel_axis=old_ndim,
+            _extra_channel_axes=new_extra,
+            _is_complex_view=False,
+        )
+
+    def conj(self) -> 'Kernel':
+        return self
+
     def __mul__(self, other):
+        if isinstance(other, _ChannelMomentScale):
+            if not other.inv:
+                raise NotImplementedError("Multiplying Kernel by non-inverted RMS factor; use `/` or `rsqrt`.")
+            return self._apply_unweighted_rmsnorm(other.axes, other.eps)
+        if other is self:
+            return self.pow(2)
         if isinstance(other, Kernel):
             from ... import stax as _stax
             k1, k2 = _align_kernels_for_binary(self, other)
@@ -723,6 +1065,22 @@ class Kernel:
                 cov2=self.cov2 * var if self.cov2 is not None else None,
             )
         if isinstance(other, torch.Tensor):
+            if self._is_complex_view and other.is_complex():
+                k_real = self.view_as_real()
+                f = other.detach()
+                while f.ndim < len(self.shape1):
+                    f = f.unsqueeze(0)
+                f_real = torch.view_as_real(f).to(dtype=self.dtype, device=self.device)
+                k_f = _tensor_to_matching_kernel(f_real, k_real)
+                k1, k2 = _align_kernels_for_binary(k_real, k_f)
+                # Complex entry (c + i s) on 2D isotropic pair has 1/2 Tr(M_t^T M_s) = c_t c_s + s_t s_s = 2 * real_gram
+                c2_f = None if k2.cov2 is None else (2.0 * k2.cov2)
+                cov1 = k1.cov1 * (2.0 * k2.cov1)
+                cov2 = None if (k1.cov2 is None or c2_f is None) else (cov1 if (k1.x1_is_x2 and k2.x1_is_x2) else k1.cov2 * c2_f)
+                nngp = k1.nngp * (2.0 * k2.nngp)
+                ntk = (k1.ntk * (2.0 * k2.nngp)) if k1.ntk is not None else None
+                return k1.replace(cov1=cov1, cov2=cov2, nngp=nngp, ntk=ntk, is_gaussian=k1.is_gaussian).view_as_complex()
+
             if other.ndim == 0:
                 var = (other.to(dtype=self.dtype, device=self.device)) ** 2
                 ntk_new = self.ntk * var if self.ntk is not None else None
@@ -734,19 +1092,30 @@ class Kernel:
                     cov1=self.cov1 * var,
                     cov2=self.cov2 * var if self.cov2 is not None else None,
                 )
-            # Channel-only scaling vector (e.g. LayerScale `gamma * x` where gamma has shape (D,) or (1, 1, D))
+            # Channel-only scaling vector (e.g. custom RMSNorm `self.weight * x` or LayerScale `gamma * x`)
             if other.shape[-1] == self.shape1[self.channel_axis] and math.prod(other.shape[:-1]) == 1:
-                var = torch.mean(other.detach().to(dtype=self.dtype, device=self.device) ** 2)
+                cfg = get_conversion_config()
+                w_std, _ = extract_weight_bias_std(other, None, fan_in=1.0)
+                var = w_std ** 2
                 ntk_new = self.ntk * var if self.ntk is not None else None
-                if ntk_new is not None and isinstance(other, nn.Parameter) and other.requires_grad:
-                    cfg = get_conversion_config()
-                    ntk_new = ntk_new + (self._raw * var if cfg.parameterization == 'ntk' else self._raw)
-                return self.replace(
+                has_w_grad = bool(other.requires_grad)
+                if ntk_new is not None and has_w_grad:
+                    if self._unweighted_rmsnorm is not None:
+                        if cfg.parameterization == 'standard':
+                            ntk_new = ntk_new + self._raw
+                    else:
+                        ntk_new = ntk_new + (self._raw * var if cfg.parameterization == 'ntk' else self._raw)
+                k_out = self.replace(
                     nngp=self._raw * var,
                     ntk=ntk_new,
                     cov1=self.cov1 * var,
                     cov2=self.cov2 * var if self.cov2 is not None else None,
                 )
+                rec = _get_layer_kernel_recorder()
+                if rec is not None and has_w_grad:
+                    k_in_rec = self._unweighted_rmsnorm[0] if self._unweighted_rmsnorm is not None else self
+                    k_out = rec('rms_norm', k_in_rec, k_out, weight=other, bias=None, fan_in=1.0, W_std=w_std, b_std=None)
+                return k_out
             # Spatial + channel tensor modulation (e.g. RoPE `q * cos` and `rotate_half(q) * sin`)
             k_other = _tensor_to_matching_kernel(other, self)
             k1, k2 = _align_kernels_for_binary(self, k_other)
@@ -765,6 +1134,10 @@ class Kernel:
         return self.__mul__(other)
 
     def __truediv__(self, other):
+        if isinstance(other, _ChannelMomentScale):
+            if other.inv:
+                raise NotImplementedError("Dividing Kernel by already-inverted RMS factor; use `*` instead.")
+            return self._apply_unweighted_rmsnorm(other.axes, other.eps)
         if isinstance(other, (int, float)):
             return self.__mul__(1.0 / float(other))
         if isinstance(other, torch.Tensor) and other.ndim == 0:
@@ -807,7 +1180,8 @@ class Kernel:
                 diagonal_batch=None, diagonal_spatial=None,
                 shape1=None, shape2=None, batch_axis=None, channel_axis=None,
                 is_height_aware=None, mask1=None, mask2=None,
-                _extra_channel_axes=None) -> 'Kernel':
+                _extra_channel_axes=None,
+                _is_complex_view=None) -> 'Kernel':
         """
         Returns a new Kernel with updated attributes.
         Uses explicit arguments to avoid dynamic kwargs specialization in torch.compile.
@@ -827,7 +1201,7 @@ class Kernel:
         else:
             new_extra = self._extra_channel_axes
 
-        return Kernel(
+        out = Kernel(
             nngp=nngp if nngp is not None else self.nngp,
             ntk=ntk if ntk is not None else self.ntk,
             cov1=new_cov1,
@@ -846,7 +1220,15 @@ class Kernel:
             mask1=mask1 if mask1 is not None else self.mask1,
             mask2=mask2 if mask2 is not None else self.mask2,
             _extra_channel_axes=new_extra,
+            _is_complex_view=_is_complex_view if _is_complex_view is not None else self._is_complex_view,
         )
+        shape_unchanged = (shape1 is None or tuple(shape1) == self.shape1) and (shape2 is None or tuple(shape2) == self.shape2)
+        if nngp is None and ntk is None and cov1 is None and cov2 is None and shape_unchanged:
+            out._linear_parent = self._linear_parent
+            out._relu_parent = self._relu_parent
+            out._square_parent = self._square_parent
+            out._unweighted_rmsnorm = self._unweighted_rmsnorm
+        return out
 
     def __getitem__(self, idx) -> 'Kernel':
         ndim = len(self.shape1)
@@ -1261,6 +1643,12 @@ class Kernel:
         if len(shape) == 1 and isinstance(shape[0], (tuple, list, torch.Size)):
             shape = tuple(shape[0])
         return self._reshape_impl(shape)
+
+    def reshape_as(self, other) -> 'Kernel':
+        return self.reshape(other.shape)
+
+    def expand_as(self, other) -> 'Kernel':
+        return self.expand(other.shape)
 
     def flatten(self, start_dim: int = 0, end_dim: int = -1) -> 'Kernel':
         ndim = len(self.shape1)
@@ -1730,7 +2118,9 @@ class Kernel:
                         for ax in sorted(spatial_axes):
                             pooled = pooled._unsqueeze_dim(ax)
                     return pooled
-            raise NotImplementedError(f"Kernel.mean is only supported across spatial/sequence axes {spatial_axes}, got dim={dim}.")
+                if (k.channel_axis % ndim) in dims and k._square_parent is not None and keepdim:
+                    return _ChannelSecondMoment(k._square_parent, dims, eps=0.0)
+            raise NotImplementedError(f"Kernel.mean is only supported across spatial/sequence axes {spatial_axes} (or channel second moment in RMSNorm), got dim={dim}.")
 
         if func in (F.avg_pool1d, F.avg_pool2d, F.avg_pool3d, F.max_pool1d, F.max_pool2d, F.max_pool3d):
             k = args[0]
@@ -1769,6 +2159,21 @@ class Kernel:
             k = args[0]
             shape_args = args[1:] if len(args) > 1 else (kwargs['shape'],)
             return k.reshape(*shape_args)
+
+        if func is torch.Tensor.reshape_as:
+            return args[0].reshape_as(args[1])
+
+        if func is torch.vmap:
+            raise NotImplementedError("torch.vmap is not directly supported on Kernel objects.")
+
+        if func is torch.view_as_complex:
+            return args[0].view_as_complex()
+
+        if func is torch.view_as_real:
+            return args[0].view_as_real()
+
+        if func in (torch.conj, torch.Tensor.conj):
+            return args[0].conj()
 
         if func in (torch.transpose, torch.Tensor.transpose):
             k = args[0]
@@ -1817,6 +2222,9 @@ class Kernel:
         if func is torch.Tensor.expand:
             return args[0].expand(*args[1:])
 
+        if func is torch.Tensor.expand_as:
+            return args[0].expand_as(args[1])
+
         if func in (torch.repeat_interleave, torch.Tensor.repeat_interleave):
             k = args[0]
             repeats = args[1] if len(args) > 1 else kwargs['repeats']
@@ -1861,6 +2269,15 @@ class Kernel:
             lhs, rhs = args[0], args[1]
             if isinstance(lhs, Kernel):
                 return lhs.__truediv__(rhs)
+
+        if func in (torch.pow, torch.Tensor.pow, torch.Tensor.__pow__):
+            lhs = args[0]
+            exp = args[1] if len(args) > 1 else kwargs['exponent']
+            if isinstance(lhs, Kernel):
+                return lhs.pow(exp)
+
+        if func in (torch.square, torch.Tensor.square):
+            return args[0].square()
 
         if func in (torch.cat, torch.concat):
             tensors = list(args[0])
@@ -2097,6 +2514,7 @@ def _kernel_flatten(obj: Kernel):
         'mask1': obj.mask1,
         'mask2': obj.mask2,
         '_extra_channel_axes': obj._extra_channel_axes,
+        '_is_complex_view': obj._is_complex_view,
     }
     return children, metadata
 

@@ -2492,3 +2492,145 @@ def RMSNorm(
     return ln_mod.kernel_fn(k, **kwargs)
 
   return init_fn, apply_fn, kernel_fn
+
+
+@layer
+@supports_masking(remask_kernel=True)
+def RoPE(
+    theta: float = 10000.0,
+    interleaved: bool = False,
+    batch_axis: int = 0,
+    channel_axis: int = -1,
+) -> InternalLayer:
+  """Rotary Position Embedding (`RoPE`) along the sequence/spatial axis."""
+
+  def init_fn(rng, input_shape):
+    d = input_shape[channel_axis]
+    if d % 2 != 0:
+      raise ValueError(f'RoPE requires an even channel dimension, got {d}.')
+    return input_shape, ()
+
+  def apply_fn(params, inputs, **kwargs):
+    _b_ax = batch_axis % inputs.ndim
+    _c_ax = channel_axis % inputs.ndim
+    x = torch.movedim(inputs, (_b_ax, _c_ax), (0, -1))
+    if x.ndim <= 2:
+      return inputs
+    t_len = x.shape[-2]
+    d = x.shape[-1]
+    if d % 2 != 0:
+      raise ValueError(f'RoPE requires an even channel dimension, got {d}.')
+    inv_freq = 1.0 / (theta ** (torch.arange(0, d, 2, device=x.device, dtype=torch.float32) / float(d)))
+    freqs = torch.outer(torch.arange(t_len, device=x.device, dtype=torch.float32), inv_freq)
+    if interleaved:
+      x_pair = x.float().reshape(*x.shape[:-1], d // 2, 2)
+      c = freqs.cos().view(*((1,) * (x.ndim - 2)), t_len, d // 2)
+      s = freqs.sin().view(*((1,) * (x.ndim - 2)), t_len, d // 2)
+      x0, x1 = x_pair[..., 0], x_pair[..., 1]
+      out = torch.stack((x0 * c - x1 * s, x0 * s + x1 * c), dim=-1).flatten(-2).to(inputs.dtype)
+    else:
+      emb = torch.cat((freqs, freqs), dim=-1).view(*((1,) * (x.ndim - 2)), t_len, d)
+      c, s = emb.cos().to(x.dtype), emb.sin().to(x.dtype)
+      x1, x2 = x[..., : d // 2], x[..., d // 2 :]
+      out = (x * c) + (torch.cat((-x2, x1), dim=-1) * s)
+    return torch.movedim(out, (0, -1), (_b_ax, _c_ax))
+
+  @requires(batch_axis=batch_axis, channel_axis=channel_axis)
+  def kernel_fn(k: Kernel, **kwargs) -> Kernel:
+    ndim = len(k.shape1)
+    _b_ax = batch_axis % ndim
+    _c_ax = channel_axis % ndim
+    d = k.shape1[_c_ax]
+    if d % 2 != 0:
+      raise ValueError(f'RoPE requires an even channel dimension, got {d}.')
+    extra_c = tuple(ax % ndim for ax in k._extra_channel_axes)
+    spatial_axes = tuple(i for i in range(ndim) if i not in (_b_ax, _c_ax, *extra_c))
+    if len(spatial_axes) == 0 or k.diagonal_spatial:
+      return k
+
+    seq_ax = spatial_axes[0] if k.is_reversed else spatial_axes[-1]
+    seq_sp_idx = 0 if k.is_reversed else (len(spatial_axes) - 1)
+    t1 = k.shape1[seq_ax]
+    t2 = k.shape2[seq_ax] if k.shape2 is not None else t1
+    inv_freq = 1.0 / (theta ** (torch.arange(0, d, 2, device=k.nngp.device, dtype=torch.float32) / float(d)))
+
+    def _rot_mat(ta: int, tb: int, target_ndim: int, b_ndim: int) -> torch.Tensor:
+      pa = torch.arange(ta, device=k.nngp.device, dtype=torch.float32)
+      pb = torch.arange(tb, device=k.nngp.device, dtype=torch.float32)
+      diff = pa[:, None] - pb[None, :]
+      r = torch.cos(diff.unsqueeze(-1) * inv_freq).mean(dim=-1).to(dtype=k.nngp.dtype)
+      view_sh = [1] * target_ndim
+      d0 = b_ndim + 2 * seq_sp_idx
+      view_sh[d0] = ta
+      view_sh[d0 + 1] = tb
+      return r.view(*view_sh)
+
+    b_cov = 1 if k.diagonal_batch else 2
+    r11 = _rot_mat(t1, t1, k.cov1.ndim, b_cov)
+    r12 = _rot_mat(t1, t2, k.nngp.ndim, 2)
+    cov1 = k.cov1 * r11
+    cov2 = None if k.cov2 is None else (cov1 if (k.cov2 is k.cov1 or k.x1_is_x2) else k.cov2 * _rot_mat(t2, t2, k.cov2.ndim, b_cov))
+    nngp = k.nngp * r12
+    ntk = None if k.ntk is None else (k.ntk * r12)
+    out = k.replace(cov1=cov1, cov2=cov2, nngp=nngp, ntk=ntk, is_gaussian=k.is_gaussian)
+    if k._extra_channel_axes:
+      out = out.replace(_extra_channel_axes=k._extra_channel_axes)
+    return out
+
+  return init_fn, apply_fn, kernel_fn
+
+
+RotaryEmbedding = RoPE
+
+
+def SwiGLU(
+    out_dim: int,
+    hidden_dim: Optional[int] = None,
+    W_std: float = 1.0,
+    b_std: Optional[float] = None,
+    parameterization: str = 'ntk',
+    batch_axis: int = 0,
+    channel_axis: int = -1,
+    has_trainable_weight: bool = True,
+    has_trainable_bias: bool = True,
+):
+  """SwiGLU gated MLP block `W_down(SiLU(W_gate x) * (W_up x))`."""
+  from .combinators import Sequential, parallel
+  from .branching import FanOut, FanInProd
+  from .elementwise import SiLU
+
+  eff_hidden = out_dim if hidden_dim is None else hidden_dim
+  gate = Sequential(
+      Linear(
+          eff_hidden,
+          W_std=W_std,
+          b_std=b_std,
+          parameterization=parameterization,
+          batch_axis=batch_axis,
+          channel_axis=channel_axis,
+          has_trainable_weight=has_trainable_weight,
+          has_trainable_bias=has_trainable_bias,
+      ),
+      SiLU(),
+  )
+  up = Linear(
+      eff_hidden,
+      W_std=W_std,
+      b_std=b_std,
+      parameterization=parameterization,
+      batch_axis=batch_axis,
+      channel_axis=channel_axis,
+      has_trainable_weight=has_trainable_weight,
+      has_trainable_bias=has_trainable_bias,
+  )
+  down = Linear(
+      out_dim,
+      W_std=W_std,
+      b_std=b_std,
+      parameterization=parameterization,
+      batch_axis=batch_axis,
+      channel_axis=channel_axis,
+      has_trainable_weight=has_trainable_weight,
+      has_trainable_bias=has_trainable_bias,
+  )
+  return Sequential(FanOut(2), parallel(gate, up), FanInProd(), down)

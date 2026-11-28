@@ -371,3 +371,257 @@ def test_unhandled_torch_op_raises_not_implemented():
     k = tt.stax.Kernel.from_inputs(torch.randn(3, 8))
     with pytest.raises(NotImplementedError):
         torch.linalg.svd(k)
+
+
+def test_relu_squared_and_rectified_monomial_all_interfaces():
+    """Verifies ReLU^2 across stax, nn, F.relu(x)**2 / .pow(2) / .square() / r*r, lift, layer_kernels, and MC parity."""
+    torch.manual_seed(21)
+    x1 = torch.randn(4, 12, requires_grad=True)
+    x2 = torch.randn(3, 12)
+
+    # 1. stax.ReLUSquared vs stax.RectifiedMonomial(2) vs nn.ReLUSquared
+    stax_net = tt.stax.Sequential(tt.stax.Linear(64), tt.stax.ReLUSquared(), tt.stax.Linear(2))
+    stax_rm2 = tt.stax.Sequential(tt.stax.Linear(64), tt.stax.RectifiedMonomial(2), tt.stax.Linear(2))
+    nn_net = tt.nn.Sequential(tt.nn.Linear(12, 64), tt.nn.ReLUSquared(), tt.nn.Linear(64, 2))
+
+    k_stax = stax_net(x1, x2)
+    k_rm2 = stax_rm2(x1, x2)
+    k_nn = nn_net.inf_kernel(x1, x2)
+    assert torch.allclose(k_stax.nngp, k_rm2.nngp, atol=1e-6)
+    assert torch.allclose(k_stax.ntk, k_rm2.ntk, atol=1e-6)
+    assert torch.allclose(k_stax.nngp, k_nn.nngp, atol=1e-6)
+    assert torch.allclose(k_stax.ntk, k_nn.ntk, atol=1e-6)
+
+    # Smoothness / differentiability check on division-free J_2 formula (including self-kernel theta=0!)
+    grad_self = nn_net.ntk_gradient(x1, None, mode="gram")
+    assert grad_self.shape == x1.shape
+    assert torch.all(torch.isfinite(grad_self))
+
+    # 2. All idiomatic PyTorch ways of writing ReLU^2 must agree identically in tt.kernel, tt.lift, and tt.layer_kernels
+    class PowMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc1 = nn.Linear(12, 64)
+            self.fc2 = nn.Linear(64, 3)
+
+        def forward(self, x):
+            return self.fc2(F.relu(self.fc1(x)) ** 2)
+
+    class SquareMethodMLP(nn.Module):
+        def __init__(self, base: PowMLP):
+            super().__init__()
+            self.fc1 = base.fc1
+            self.fc2 = base.fc2
+            self.relu = nn.ReLU()
+
+        def forward(self, x):
+            return self.fc2(self.relu(self.fc1(x)).square())
+
+    class SelfMulMLP(nn.Module):
+        def __init__(self, base: PowMLP):
+            super().__init__()
+            self.fc1 = base.fc1
+            self.fc2 = base.fc2
+
+        def forward(self, x):
+            r = F.relu(self.fc1(x))
+            return self.fc2(r * r)
+
+    m_pow = PowMLP()
+    m_sq = SquareMethodMLP(m_pow)
+    m_mul = SelfMulMLP(m_pow)
+
+    k_pow = tt.kernel(m_pow, x1.detach(), x2)
+    k_sq = tt.kernel(m_sq, x1.detach(), x2)
+    k_mul = tt.kernel(m_mul, x1.detach(), x2)
+    k_lift_pow = tt.lift(m_pow).kernels(x1.detach(), x2)
+    k_lift_sq = tt.lift(m_sq).kernels(x1.detach(), x2)
+    k_lift_mul = tt.lift(m_mul).kernels(x1.detach(), x2)
+
+    for k_cand in (k_sq, k_mul, k_lift_pow, k_lift_sq, k_lift_mul):
+        assert torch.allclose(k_pow.nngp, k_cand.nngp, atol=1e-6)
+        assert torch.allclose(k_pow.ntk, k_cand.ntk, atol=1e-6)
+
+    # Layer kernels exact additivity
+    k_pow_self = tt.kernel(m_pow, x1.detach())
+    lk_pow = tt.layer_kernels(m_pow, x1.detach())
+    assert set(lk_pow.keys()) == {"fc1", "fc2"}
+    assert torch.allclose(sum(v.ntk for v in lk_pow.values()), k_pow_self.ntk, rtol=1e-5, atol=1e-5)
+
+    # 3. Wide Monte Carlo empirical NTK parity on ReLU^2 MLP
+    x_mc = torch.randn(3, 8)
+    emp_acc = None
+    ana_acc = None
+    n_mc = 48
+    for s in range(n_mc):
+        torch.manual_seed(500 + s)
+        m_wide = nn.Sequential(nn.Linear(8, 1024, bias=False), tt.nn.ReLUSquared(), nn.Linear(1024, 2, bias=False))
+        # Match standard-parameterization analytical kernel
+        nn.init.normal_(m_wide[0].weight, 0.0, 1.0 / math.sqrt(8))
+        nn.init.normal_(m_wide[2].weight, 0.0, 1.0 / math.sqrt(1024))
+        emp_k = tt.empirical_ntk(m_wide, x_mc, diagonal_outputs=True).detach()
+        ana_k = tt.kernel(m_wide, x_mc).ntk.detach()
+        emp_acc = emp_k if emp_acc is None else (emp_acc + emp_k)
+        ana_acc = ana_k if ana_acc is None else (ana_acc + ana_k)
+    rel_err = _rel_frob_error(ana_acc / n_mc, emp_acc / n_mc)
+    assert rel_err < 0.05, f"Expected < 5% MC relative NTK error for ReLU^2 MLP, got {rel_err:.4%}"
+
+
+def test_custom_handrolled_rmsnorm_and_complex_rope_and_swiglu():
+    """Verifies HuggingFace-style hand-rolled RMSNorm, Meta-style complex RoPE (`view_as_complex`/`polar`/`view_as_real`),
+    `stax.RoPE` / `nn.RoPE`, and `stax.SwiGLU` / `nn.SwiGLU` across `tt.kernel`, `tt.lift`, and `tt.layer_kernels`.
+    """
+    torch.manual_seed(33)
+
+    # 1. Hand-rolled LlamaRMSNorm (with mixed-precision .to(float32) / .to(input_dtype)) & sqrt-division RMSNorm
+    class HandRolledLlamaRMSNorm(nn.Module):
+        def __init__(self, dim: int, eps: float = 1e-6):
+            super().__init__()
+            self.weight = nn.Parameter(torch.linspace(0.8, 1.2, dim))
+            self.eps = eps
+
+        def forward(self, hidden_states):
+            input_dtype = hidden_states.dtype
+            hidden_states = hidden_states.to(torch.float32)
+            variance = hidden_states.pow(2).mean(-1, keepdim=True)
+            hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
+            return self.weight * hidden_states.to(input_dtype)
+
+    class DivSqrtRMSNorm(nn.Module):
+        def __init__(self, weight: nn.Parameter, eps: float = 1e-6):
+            super().__init__()
+            self.weight = weight
+            self.eps = eps
+
+        def forward(self, x):
+            rms = torch.sqrt((x * x).mean(dim=-1, keepdim=True) + self.eps)
+            return (x / rms) * self.weight
+
+    dim = 32
+    custom_rms = HandRolledLlamaRMSNorm(dim, eps=1e-5)
+    div_rms = DivSqrtRMSNorm(custom_rms.weight, eps=1e-5)
+    tt_rms = tt.nn.RMSNorm(dim, eps=1e-5, parameterization='standard')
+    with torch.no_grad():
+        tt_rms.weight.copy_(custom_rms.weight)
+    w_rms = float(torch.sqrt(torch.mean(custom_rms.weight.detach() ** 2)).item())
+    tt_rms.W_std = w_rms
+
+    x_seq1 = torch.randn(3, 6, dim)
+    x_seq2 = torch.randn(2, 4, dim)
+
+    k_custom = tt.kernel(custom_rms, x_seq1, x_seq2)
+    k_div = tt.kernel(div_rms, x_seq1, x_seq2)
+    k_tt_rms = tt.kernel(tt_rms, x_seq1, x_seq2)
+    k_lift_rms = tt.lift(custom_rms).kernels(x_seq1, x_seq2)
+
+    for k_cand in (k_div, k_tt_rms, k_lift_rms):
+        assert torch.allclose(k_custom.nngp, k_cand.nngp, atol=1e-5)
+        assert torch.allclose(k_custom.ntk, k_cand.ntk, atol=1e-5)
+
+    # 2. RoPE equivalence: stax.RoPE == nn.RoPE == real rotate_half == Meta complex view_as_complex/polar/view_as_real
+    rope_mod = tt.nn.RoPE(dim=dim, theta=10000.0, interleaved=False)
+    rope_interleaved = tt.nn.RoPE(dim=dim, theta=10000.0, interleaved=True)
+    assert rope_mod(x_seq1).shape == x_seq1.shape
+    assert rope_interleaved(x_seq1).shape == x_seq1.shape
+
+    class ComplexRoPEWrapper(nn.Module):
+        def __init__(self, d: int, theta: float = 10000.0):
+            super().__init__()
+            self.d = d
+            self.theta = theta
+
+        def forward(self, x):
+            t_len = x.size(-2)
+            inv_freq = 1.0 / (self.theta ** (torch.arange(0, self.d, 2, device=x.device, dtype=torch.float32) / self.d))
+            freqs = torch.outer(torch.arange(t_len, device=x.device, dtype=torch.float32), inv_freq)
+            freqs_cis = torch.polar(torch.ones_like(freqs), freqs)
+            xq_ = torch.view_as_complex(x.float().reshape(*x.shape[:-1], -1, 2))
+            return torch.view_as_real(xq_ * freqs_cis).flatten(-2).type_as(x)
+
+    complex_rope = ComplexRoPEWrapper(dim)
+    k_rope_nn = rope_mod.inf_kernel(x_seq1, x_seq2)
+    k_rope_inter = rope_interleaved.inf_kernel(x_seq1, x_seq2)
+    k_rope_complex = tt.kernel(complex_rope, x_seq1, x_seq2)
+    assert torch.allclose(k_rope_nn.nngp, k_rope_inter.nngp, atol=1e-5)
+    assert torch.allclose(k_rope_nn.nngp, k_rope_complex.nngp, atol=1e-5)
+    assert torch.allclose(k_rope_nn.ntk, k_rope_complex.ntk, atol=1e-5)
+
+    # 3. stax.SwiGLU & nn.SwiGLU consistency + layer_kernels additivity
+    swiglu_nn = tt.nn.SwiGLU(in_features=dim, hidden_features=64, out_features=dim, bias=False, parameterization='ntk')
+    swiglu_stax = tt.stax.SwiGLU(out_dim=dim, hidden_dim=64, b_std=None, parameterization='ntk')
+    assert swiglu_nn(x_seq1).shape == x_seq1.shape
+    k_swi_nn = swiglu_nn.inf_kernel(x_seq1, x_seq2)
+    k_swi_stax = swiglu_stax(x_seq1, x_seq2, channel_axis=-1)
+    assert torch.allclose(k_swi_nn.nngp, k_swi_stax.nngp, atol=1e-5)
+    assert torch.allclose(k_swi_nn.ntk, k_swi_stax.ntk, atol=1e-5)
+
+    k_swi_self = tt.kernel(swiglu_nn, x_seq1)
+    lk_swi = tt.layer_kernels(swiglu_nn, x_seq1)
+    assert set(lk_swi.keys()) == {"gate_proj", "up_proj", "down_proj"}
+    assert torch.allclose(sum(v.ntk for v in lk_swi.values()), k_swi_self.ntk.sum(dim=(-2, -1)), rtol=1e-5, atol=1e-4)
+
+    # 4. Full Meta-Llama block combining hand-rolled RMSNorm + complex RoPE + SwiGLU
+    class MetaLlamaBlock(nn.Module):
+        def __init__(self, d: int = 32, heads: int = 4):
+            super().__init__()
+            self.heads = heads
+            self.head_dim = d // heads
+            self.norm1 = HandRolledLlamaRMSNorm(d)
+            self.q_proj = nn.Linear(d, d, bias=False)
+            self.k_proj = nn.Linear(d, d, bias=False)
+            self.v_proj = nn.Linear(d, d, bias=False)
+            self.o_proj = nn.Linear(d, d, bias=False)
+            self.norm2 = HandRolledLlamaRMSNorm(d)
+            self.gate_proj = nn.Linear(d, 2 * d, bias=False)
+            self.up_proj = nn.Linear(d, 2 * d, bias=False)
+            self.down_proj = nn.Linear(2 * d, d, bias=False)
+
+        def forward(self, x):
+            B, T, C = x.size()
+            h = self.norm1(x)
+            xq = self.q_proj(h).view(B, T, self.heads, self.head_dim)
+            xk = self.k_proj(h).view(B, T, self.heads, self.head_dim)
+            xv = self.v_proj(h).view(B, T, self.heads, self.head_dim).transpose(1, 2)
+
+            inv_freq = 1.0 / (10000.0 ** (torch.arange(0, self.head_dim, 2, device=x.device).float() / self.head_dim))
+            freqs = torch.outer(torch.arange(T, device=x.device).float(), inv_freq)
+            freqs_cis = torch.polar(torch.ones_like(freqs), freqs).view(1, T, 1, self.head_dim // 2)
+
+            xq_out = torch.view_as_real(torch.view_as_complex(xq.float().reshape(B, T, self.heads, -1, 2)) * freqs_cis).flatten(3).type_as(x).transpose(1, 2)
+            xk_out = torch.view_as_real(torch.view_as_complex(xk.float().reshape(B, T, self.heads, -1, 2)) * freqs_cis).flatten(3).type_as(x).transpose(1, 2)
+
+            attn = F.scaled_dot_product_attention(xq_out, xk_out, xv, is_causal=True)
+            x = x + self.o_proj(attn.transpose(1, 2).contiguous().view(B, T, C))
+            h2 = self.norm2(x)
+            return x + self.down_proj(F.silu(self.gate_proj(h2)) * self.up_proj(h2))
+
+    meta_blk = MetaLlamaBlock(d=dim, heads=4)
+    k_meta = tt.kernel(meta_blk, x_seq1)
+    k_meta_cross = tt.kernel(meta_blk, x_seq1, x_seq2)
+    lk_meta = tt.layer_kernels(meta_blk, x_seq1)
+    assert k_meta.ntk.shape == (3, 3, 6, 6)
+    assert k_meta_cross.ntk.shape == (3, 2, 6, 4)
+    assert "norm1" in lk_meta and "norm2" in lk_meta and "q_proj" in lk_meta and "down_proj" in lk_meta
+    assert torch.allclose(sum(v.ntk for v in lk_meta.values()), k_meta.ntk.sum(dim=(-2, -1)), rtol=1e-5, atol=1e-4)
+
+
+@pytest.mark.skipif(__import__("sys").platform == "win32", reason="torch.compile requires Linux / WSL2")
+def test_torch_compile_modern_layers():
+    """Verifies RMSNorm + RoPE + SwiGLU + ReLUSquared compile cleanly under torch.compile."""
+    torch.manual_seed(77)
+    x1 = torch.randn(3, 6, 16)
+    x2 = torch.randn(2, 6, 16)
+    net = tt.stax.Sequential(
+        tt.stax.Linear(16, channel_axis=-1),
+        tt.stax.RMSNorm(),
+        tt.stax.RoPE(),
+        tt.stax.SwiGLU(16, hidden_dim=32),
+        tt.stax.ReLUSquared(),
+        tt.stax.Linear(4, channel_axis=-1),
+    )
+    # Warm static shape cache, then compile
+    k_eager = net(x1, x2, channel_axis=-1)
+    compiled_fn = torch.compile(lambda a, b: net(a, b, channel_axis=-1))
+    k_comp = compiled_fn(x1, x2)
+    assert torch.allclose(k_eager.nngp, k_comp.nngp, rtol=1e-4, atol=1e-5)
+    assert torch.allclose(k_eager.ntk, k_comp.ntk, rtol=1e-4, atol=1e-5)

@@ -68,8 +68,12 @@ def _elementwise(
 
     # Symbolic assertion to avoid Dynamo guards during tracing
     torch._assert(k.is_gaussian, "The input to the activation function must be Gaussian.")
+    k_in = k
     k = kernel_fn(k)
-    return k.replace(is_gaussian=False)
+    out = k.replace(is_gaussian=False)
+    if name == 'ABReLU(0, 1)':
+      out._relu_parent = k_in
+    return out
 
   init_fn.__name__ = apply_fn.__name__ = new_kernel_fn.__name__ = name
   return init_fn, apply_fn, new_kernel_fn
@@ -247,6 +251,33 @@ def RectifiedMonomial(degree: int) -> InternalLayer:
         prod: torch.Tensor,
         ntk: Optional[torch.Tensor] = None
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+      if degree == 0:
+        square_root = _sqrt(prod - nngp**2)
+        angles = _arctan2(square_root, nngp, fill_zero=0.0)
+        nngp_new = (math.pi - angles) / (2.0 * math.pi)
+        ntk_out = torch.zeros_like(ntk) if ntk is not None else None
+        return nngp_new, ntk_out
+
+      if degree == 1:
+        square_root = _sqrt(prod - nngp**2)
+        angles = _arctan2(square_root, nngp, fill_zero=math.pi / 2)
+        dot_sigma = (math.pi - angles) / (2.0 * math.pi)
+        nngp_new = square_root / (2.0 * math.pi) + dot_sigma * nngp
+        ntk_out = (ntk * dot_sigma) if ntk is not None else None
+        return nngp_new, ntk_out
+
+      if degree == 2:
+        # Exact division-free Cho & Saul (2009) J_2 formula for ReLU^2 = max(0, x)^2
+        square_root = _sqrt(prod - nngp**2)
+        angles = _arctan2(square_root, nngp, fill_zero=math.pi / 2)
+        pi_minus_theta = math.pi - angles
+        nngp_new = (3.0 * square_root * nngp + pi_minus_theta * (prod + 2.0 * (nngp**2))) / (2.0 * math.pi)
+        if ntk is not None:
+          dot_sigma = 2.0 * (square_root + pi_minus_theta * nngp) / math.pi
+          ntk_out = ntk * dot_sigma
+        else:
+          ntk_out = None
+        return nngp_new, ntk_out
 
       sqrt_prod = _sqrt(prod)
       coeff = (sqrt_prod**degree) / (2 * math.pi)
@@ -256,12 +287,9 @@ def RectifiedMonomial(degree: int) -> InternalLayer:
       sqrt_prod_flat = sqrt_prod.reshape(-1)
       
       if ntk is not None:
-        if degree == 0:
-          ntk_out = torch.zeros_like(ntk)
-        else:
-          j_dot_fn = vmap(grad(j_fn, argnums=0))
-          j_dot = j_dot_fn(nngp_flat, sqrt_prod_flat).reshape(nngp.shape)
-          ntk_out = ntk * (coeff * j_dot)
+        j_dot_fn = vmap(grad(j_fn, argnums=0))
+        j_dot = j_dot_fn(nngp_flat, sqrt_prod_flat).reshape(nngp.shape)
+        ntk_out = ntk * (coeff * j_dot)
       else:
         ntk_out = None
 
@@ -354,6 +382,11 @@ def ABRelu(
 
 def ReLU(do_stabilize: bool = False) -> InternalLayer:
   return ABRelu(0, 1, do_stabilize)
+
+
+def ReLUSquared() -> InternalLayer:
+  """Squared ReLU nonlinearity `max(0, x)^2`."""
+  return RectifiedMonomial(2)
 
 
 def LeakyReLU(alpha: float, do_stabilize: bool = False) -> InternalLayer:

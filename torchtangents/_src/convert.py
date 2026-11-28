@@ -28,6 +28,9 @@ from .nn.modules import (
     SumPool3d,
     LayerNorm,
     RMSNorm,
+    RoPE,
+    RotaryEmbedding,
+    SwiGLU,
     Embedding,
     MultiheadAttention,
     Dropout,
@@ -42,12 +45,19 @@ from .nn.modules import (
     SiLU,
     Tanh,
     Erf,
+    Polynomial,
+    RectifiedMonomial,
+    ReLUSquared,
+    FanInProd,
+    FanInConcat,
     compute_empirical_ntk,
 )
 from .. import stax as _stax
 from .utils.kernel import (
     Kernel,
     TokenInput,
+    _ChannelMomentScale,
+    _ChannelSecondMoment,
     _KernelDispatchMode,
     _LAYER_KERNEL_HOOK_TLS,
     _broadcast_kernel_batch,
@@ -99,6 +109,14 @@ _FUNCTIONAL_KERNEL_MAP: Dict[Any, Callable[..., Any]] = {
     torch.exp: lambda args, kw, get: _stax.Exp().kernel_fn(args[0], get=get),
     torch.sign: lambda args, kw, get: _stax.Sign().kernel_fn(args[0], get=get),
     torch.flatten: lambda args, kw, get: _dispatch_fx_fn(torch.flatten, args, kw, get),
+    torch.mean: lambda args, kw, get: _dispatch_fx_fn(torch.mean, args, kw, get),
+    torch.rsqrt: lambda args, kw, get: _dispatch_fx_fn(torch.rsqrt, args, kw, get),
+    torch.sqrt: lambda args, kw, get: _dispatch_fx_fn(torch.sqrt, args, kw, get),
+    torch.pow: lambda args, kw, get: _dispatch_fx_fn(torch.pow, args, kw, get),
+    torch.square: lambda args, kw, get: _dispatch_fx_fn(torch.square, args, kw, get),
+    torch.view_as_complex: lambda args, kw, get: _dispatch_fx_fn(torch.view_as_complex, args, kw, get),
+    torch.view_as_real: lambda args, kw, get: _dispatch_fx_fn(torch.view_as_real, args, kw, get),
+    torch.conj: lambda args, kw, get: _dispatch_fx_fn(torch.conj, args, kw, get),
     F.linear: lambda args, kw, get: _dispatch_fx_fn(F.linear, args, kw, get),
     F.layer_norm: lambda args, kw, get: _dispatch_fx_fn(F.layer_norm, args, kw, get),
     F.scaled_dot_product_attention: lambda args, kw, get: _dispatch_fx_fn(F.scaled_dot_product_attention, args, kw, get),
@@ -109,10 +127,13 @@ _FUNCTIONAL_KERNEL_MAP: Dict[Any, Callable[..., Any]] = {
     operator.mul: lambda args, kw, get: _dispatch_fx_fn(operator.mul, args, kw, get),
     torch.mul: lambda args, kw, get: _dispatch_fx_fn(torch.mul, args, kw, get),
     operator.truediv: lambda args, kw, get: _dispatch_fx_fn(operator.truediv, args, kw, get),
+    operator.pow: lambda args, kw, get: _dispatch_fx_fn(operator.pow, args, kw, get),
     torch.cat: lambda args, kw, get: _dispatch_fx_fn(torch.cat, args, kw, get),
     torch.concat: lambda args, kw, get: _dispatch_fx_fn(torch.concat, args, kw, get),
     operator.getitem: lambda args, kw, get: _dispatch_fx_fn(operator.getitem, args, kw, get),
 }
+if hasattr(F, 'rms_norm'):
+    _FUNCTIONAL_KERNEL_MAP[F.rms_norm] = lambda args, kw, get: _dispatch_fx_fn(F.rms_norm, args, kw, get)
 
 
 def _copy_linear_params(src: nn.Linear, dst: Linear) -> Linear:
@@ -515,7 +536,7 @@ def _infer_model_input_reqs(model: Any, x1: torch.Tensor) -> dict:
             if isinstance(m, (nn.MultiheadAttention, nn.TransformerEncoderLayer, nn.TransformerDecoderLayer)):
                 bf = getattr(m, 'batch_first', True)
                 return {'batch_axis': 0 if bf else 1, 'channel_axis': -1}
-            if isinstance(m, (nn.Linear, nn.LayerNorm, RMSNorm, nn.Embedding)):
+            if isinstance(m, (nn.Linear, nn.LayerNorm, RMSNorm, RoPE, SwiGLU, nn.Embedding)):
                 return {'batch_axis': 0, 'channel_axis': -1}
             if hasattr(nn, 'RMSNorm') and isinstance(m, nn.RMSNorm):
                 return {'batch_axis': 0, 'channel_axis': -1}
@@ -784,8 +805,11 @@ class LiftedModule(StaxModule):
                                 )
                         elif op_type == 'call_function':
                             has_kernel_arg = any(
-                                isinstance(a, (Kernel, TokenInput))
-                                or (isinstance(a, (list, tuple)) and any(isinstance(x, (Kernel, TokenInput)) for x in a))
+                                isinstance(a, (Kernel, TokenInput, _ChannelSecondMoment, _ChannelMomentScale))
+                                or (
+                                    isinstance(a, (list, tuple))
+                                    and any(isinstance(x, (Kernel, TokenInput, _ChannelSecondMoment, _ChannelMomentScale)) for x in a)
+                                )
                                 for a in args
                             )
                             if has_kernel_arg and target in _FUNCTIONAL_KERNEL_MAP:
