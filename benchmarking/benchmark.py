@@ -29,6 +29,7 @@ logging.getLogger("torch.utils._sympy").setLevel(logging.ERROR)
 
 torch._dynamo.config.cache_size_limit = 64  # Allow more metadata variants
 
+
 def clear_cuda_cache(device=None):
     """Thoroughly free Python garbage, flush CUDA memory allocator cache, and reset peak stats."""
     gc.collect()
@@ -44,9 +45,53 @@ def clear_cuda_cache(device=None):
             torch.cuda.ipc_collect()
             torch.cuda.reset_peak_memory_stats()
 
+
+def _build_transformer_tt(d_model=256, n_heads=8, n_layers=4, num_classes=10):
+    def TransformerBlock_tt():
+        AttnBranch = stax.Sequential(
+            stax.LayerNorm(axis=-1, channel_axis=-1),
+            stax.GlobalSelfAttention(
+                n_chan_out=d_model,
+                n_chan_key=d_model,
+                n_chan_val=d_model,
+                n_heads=n_heads,
+                channel_axis=-1,
+            ),
+            stax.Linear(d_model, channel_axis=-1),
+        )
+        AttnRes = stax.Sequential(
+            stax.FanOut(2),
+            stax.parallel(AttnBranch, stax.Identity()),
+            stax.FanInSum(),
+        )
+        MlpBranch = stax.Sequential(
+            stax.LayerNorm(axis=-1, channel_axis=-1),
+            stax.Linear(2 * d_model, channel_axis=-1),
+            stax.GeLU(),
+            stax.Linear(d_model, channel_axis=-1),
+        )
+        MlpRes = stax.Sequential(
+            stax.FanOut(2),
+            stax.parallel(MlpBranch, stax.Identity()),
+            stax.FanInSum(),
+        )
+        return stax.Sequential(AttnRes, MlpRes)
+
+    blocks = [stax.Linear(d_model, channel_axis=-1)]
+    for _ in range(n_layers):
+        blocks.append(TransformerBlock_tt())
+    blocks.extend([
+        stax.LayerNorm(axis=-1, channel_axis=-1),
+        stax.GlobalAvgPool(channel_axis=-1),
+        stax.Linear(num_classes, channel_axis=-1),
+    ])
+    return stax.Sequential(*blocks)
+
+
 def run_benchmark(device, dtype, use_tf32=False, batch_size=128, input_dim=64, model_type='mlp', use_compile=False, num_iters=None, warmup_iters=None, pbar=None, format_label=""):
     clear_cuda_cache(device)
-    times = []
+    times_entry = []
+    times_total = []
     mems = []
     try:
         if device.type == 'cuda':
@@ -54,7 +99,7 @@ def run_benchmark(device, dtype, use_tf32=False, batch_size=128, input_dim=64, m
             torch.backends.cudnn.allow_tf32 = use_tf32
             if hasattr(torch, 'set_float32_matmul_precision'):
                 torch.set_float32_matmul_precision('high' if use_tf32 else 'highest')
-        
+
         if model_type == 'mlp':
             layers = []
             # Deep MLP - 10 layers
@@ -63,10 +108,10 @@ def run_benchmark(device, dtype, use_tf32=False, batch_size=128, input_dim=64, m
                 layers.append(stax.ReLU())
             layers.append(stax.Linear(10))
             tt_model = stax.Sequential(*layers)
-            
+
             x_1 = torch.randn(batch_size, input_dim, device=device, dtype=dtype)
             x_2 = torch.randn(batch_size, input_dim, device=device, dtype=dtype)
-            
+
         elif model_type == 'cnn':
             # Deep CNN
             spatial = input_dim
@@ -83,7 +128,7 @@ def run_benchmark(device, dtype, use_tf32=False, batch_size=128, input_dim=64, m
             )
             x_1 = torch.randn(batch_size, 3, spatial, spatial, device=device, dtype=dtype)
             x_2 = torch.randn(batch_size, 3, spatial, spatial, device=device, dtype=dtype)
-            
+
         elif model_type == 'resnet':
             def WideResnetBlock_tt(channels, strides=(1, 1), channel_mismatch=False):
                 Main = stax.Sequential(
@@ -92,8 +137,8 @@ def run_benchmark(device, dtype, use_tf32=False, batch_size=128, input_dim=64, m
                 Shortcut = stax.Identity() if not channel_mismatch else stax.Conv(
                     channels, (3, 3), strides, padding='SAME')
                 return stax.Sequential(stax.FanOut(2),
-                                      stax.parallel(Main, Shortcut),
-                                      stax.FanInSum())
+                                       stax.parallel(Main, Shortcut),
+                                       stax.FanInSum())
 
             def WideResnetGroup_tt(n, channels, strides=(1, 1)):
                 blocks = []
@@ -113,17 +158,26 @@ def run_benchmark(device, dtype, use_tf32=False, batch_size=128, input_dim=64, m
                     stax.Linear(num_classes, 1., 0.))
 
             tt_model = WideResnet_tt(block_size=1, k=1, num_classes=10)
-            
+
             spatial = input_dim
             x_1 = torch.randn(batch_size, 3, spatial, spatial, device=device, dtype=dtype)
             x_2 = torch.randn(batch_size, 3, spatial, spatial, device=device, dtype=dtype)
-        
+
+        elif model_type == 'transformer':
+            seq_len = input_dim
+            tt_model = _build_transformer_tt(d_model=256, n_heads=8, n_layers=4, num_classes=10)
+            x_1 = torch.randn(batch_size, seq_len, 64, device=device, dtype=dtype)
+            x_2 = torch.randn(batch_size, seq_len, 64, device=device, dtype=dtype)
+
         def _get_ntk(a, b):
             # In TorchTangents stax, the module is directly callable to compute kernels
             return tt_model(a, b, get=('ntk',)).ntk
-            
+
         if use_compile:
             try:
+                # Populate static shape caches eagerly once so torch._dynamo traces a pure read-only graph
+                with torch.no_grad():
+                    _ = _get_ntk(x_1, x_2)
                 # 'max-autotune' requires Triton, which is often missing on Windows
                 # We catch the error to provide a clear explanation.
                 _get_ntk = torch.compile(_get_ntk, mode="max-autotune", dynamic=False)
@@ -132,19 +186,19 @@ def run_benchmark(device, dtype, use_tf32=False, batch_size=128, input_dim=64, m
                     eff_i = num_iters if num_iters is not None else 20
                     pbar.update(eff_i)
                 return (f"Compilation Error: {e}", 0.0), (f"Compilation Error: {e}", 0.0), (0.0, 0.0)
-            
+
         # Warmup
         if warmup_iters is None:
-            warmup_iters = 1 if (device.type == 'cpu' and model_type in ('cnn', 'resnet')) else 3
+            warmup_iters = 1 if (device.type == 'cpu' and model_type in ('cnn', 'resnet', 'transformer')) else 3
         if num_iters is None:
-            num_iters = 5 if (device.type == 'cpu' and model_type in ('cnn', 'resnet')) else 20
+            num_iters = 5 if (device.type == 'cpu' and model_type in ('cnn', 'resnet', 'transformer')) else 20
         for _ in range(warmup_iters):
             _ = _get_ntk(x_1, x_2)
-            
+
         if device.type == 'cuda':
             torch.cuda.reset_peak_memory_stats(device)
             torch.cuda.synchronize(device)
-            
+
         # Benchmark per-iteration timing & memory
         times_entry = []
         times_total = []
@@ -155,16 +209,16 @@ def run_benchmark(device, dtype, use_tf32=False, batch_size=128, input_dim=64, m
             if device.type == 'cuda':
                 torch.cuda.reset_peak_memory_stats(device)
                 torch.cuda.synchronize(device)
-                
+
             t0 = time.perf_counter()
             _ = _get_ntk(x_1, x_2)
-            
+
             if device.type == 'cuda':
                 torch.cuda.synchronize(device)
                 mems.append(torch.cuda.max_memory_allocated(device) / (1024 ** 3))
             else:
                 mems.append(0.0)
-                
+
             t1 = time.perf_counter()
             time_total_ms = (t1 - t0) * 1000.0
             time_entry_ms = time_total_ms / entries
@@ -192,13 +246,18 @@ def run_benchmark(device, dtype, use_tf32=False, batch_size=128, input_dim=64, m
         mem_std = float(np.std(mems, ddof=1)) if len(mems) > 1 else 0.0
 
         return (time_entry_mean, time_entry_std), (time_total_mean, time_total_std), (mem_mean, mem_std)
-        
+
     except RuntimeError as e:
         if pbar is not None:
             eff_i = num_iters if num_iters is not None else 20
             remaining = eff_i - len(times_entry)
             if remaining > 0:
                 pbar.update(remaining)
+        if use_compile:
+            try:
+                torch._dynamo.reset()
+            except Exception:
+                pass
         if "out of memory" in str(e).lower():
             return ("OOM", 0.0), ("OOM", 0.0), (0.0, 0.0)
         else:
@@ -209,9 +268,15 @@ def run_benchmark(device, dtype, use_tf32=False, batch_size=128, input_dim=64, m
             remaining = eff_i - len(times_entry)
             if remaining > 0:
                 pbar.update(remaining)
+        if use_compile:
+            try:
+                torch._dynamo.reset()
+            except Exception:
+                pass
         return (f"Error: {e}", 0.0), (f"Error: {e}", 0.0), (0.0, 0.0)
     finally:
         clear_cuda_cache(device)
+
 
 def save_results_to_csv(out_path, results, framework, model, batch_size, input_dim):
     parent_dir = os.path.dirname(out_path)
@@ -319,47 +384,65 @@ def save_results_to_csv(out_path, results, framework, model, batch_size, input_d
 def main():
     parser = argparse.ArgumentParser(description='Run TorchTangents benchmarks.')
     parser.add_argument('--batch_size', type=int, default=None, help='Batch size for N_train and N_test')
-    parser.add_argument('--input_dim', type=int, default=None, help='Input feature dimension or spatial size for CNNs')
-    parser.add_argument('--model', type=str, choices=['mlp', 'cnn', 'resnet'], default='mlp', help='Model architecture to benchmark')
+    parser.add_argument('--input_dim', type=int, default=None, help='Input feature dimension, spatial size for CNNs, or sequence length for Transformers')
+    parser.add_argument('--model', type=str, choices=['mlp', 'cnn', 'resnet', 'transformer'], default='mlp', help='Model architecture to benchmark')
     parser.add_argument('-n', '--num_iters', '--iters', type=int, default=None, dest='num_iters', help='Number of benchmark iterations')
     parser.add_argument('--warmup_iters', type=int, default=None, help='Number of warmup iterations')
     parser.add_argument('--skip_cpu', action='store_true', help='Skip CPU benchmarking')
-    parser.add_argument('--compile', action='store_true', help='Also run and compare with torch.compile using max-autotune (can be extremely slow to compile startup)')
+    parser.add_argument('--compile', action='store_true', help='Also run and compare with torch.compile using max-autotune (can be slow to compile on first run)')
     parser.add_argument('--compile_only', action='store_true', help='Only run torch.compile benchmarks (skips uncompiled runs)')
+    parser.add_argument('--precisions', nargs='+', type=str, default=['FP16', 'BF16', 'FP32', 'TF32', 'FP64'], help='Precisions to benchmark (choices: FP16, BF16, FP32, TF32, FP64)')
     parser.add_argument('-o', '--out', type=str, default=None, help='Path to output CSV file to save benchmark results')
     args = parser.parse_args()
-    
-    # Model-specific defaults if not explicitly provided
+    selected_precisions = {p.upper() for p in args.precisions}
+
+    # Model-specific defaults if not explicitly provided (matches OPT2026 paper configs)
     if args.batch_size is None:
-        args.batch_size = 128 if args.model == 'mlp' else (8 if args.model == 'cnn' else 4)
+        if args.model == 'mlp':
+            args.batch_size = 128
+        elif args.model == 'transformer':
+            args.batch_size = 16
+        else:
+            # cnn & resnet default to batch_size=4
+            args.batch_size = 4
     if args.input_dim is None:
-        args.input_dim = 64 if args.model == 'mlp' else (16 if args.model == 'cnn' else 32)
-    
+        if args.model == 'mlp':
+            args.input_dim = 64
+        else:
+            # cnn & resnet default to 32x32 spatial; transformer defaults to seq_len=32
+            args.input_dim = 32
+
     devices = [torch.device('cpu')]
     if torch.cuda.is_available():
         devices.append(torch.device('cuda'))
         print(f"CUDA is available. GPU: {torch.cuda.get_device_name(0)}")
     else:
         print("CUDA is not available.")
-        
+
     configs = [
-        {'format': 'FP', 'precision': 16, 'dtype': torch.float16, 'tf32': False},
-        {'format': 'FP', 'precision': 32, 'dtype': torch.float32, 'tf32': False},
-        {'format': 'FP', 'precision': 64, 'dtype': torch.float64, 'tf32': False},
+        cfg for cfg in [
+            {'format': 'FP', 'precision': 16, 'dtype': torch.float16, 'tf32': False},
+            {'format': 'FP', 'precision': 32, 'dtype': torch.float32, 'tf32': False},
+            {'format': 'FP', 'precision': 64, 'dtype': torch.float64, 'tf32': False},
+        ]
+        if f"{cfg['format']}{cfg['precision']}" in selected_precisions
     ]
-    
+
     cuda_configs = [
-        {'format': 'FP', 'precision': 16, 'dtype': torch.float16, 'tf32': False},
-        {'format': 'BF', 'precision': 16, 'dtype': torch.bfloat16, 'tf32': False},
-        {'format': 'FP', 'precision': 32, 'dtype': torch.float32, 'tf32': False},
-        {'format': 'TF', 'precision': 32, 'dtype': torch.float32, 'tf32': True},
-        {'format': 'FP', 'precision': 64, 'dtype': torch.float64, 'tf32': False},
+        cfg for cfg in [
+            {'format': 'FP', 'precision': 16, 'dtype': torch.float16, 'tf32': False},
+            {'format': 'BF', 'precision': 16, 'dtype': torch.bfloat16, 'tf32': False},
+            {'format': 'FP', 'precision': 32, 'dtype': torch.float32, 'tf32': False},
+            {'format': 'TF', 'precision': 32, 'dtype': torch.float32, 'tf32': True},
+            {'format': 'FP', 'precision': 64, 'dtype': torch.float64, 'tf32': False},
+        ]
+        if f"{cfg['format']}{cfg['precision']}" in selected_precisions
     ]
-    
+
     results = []
-    
+
     if not args.skip_cpu and not args.compile_only:
-        eff_iters = args.num_iters if args.num_iters is not None else (5 if args.model in ('cnn', 'resnet') else 20)
+        eff_iters = args.num_iters if args.num_iters is not None else (5 if args.model in ('cnn', 'resnet', 'transformer') else 20)
         total_cpu_iters = len(configs) * eff_iters
         print(f"Running benchmarks for CPU... (model={args.model}, batch_size={args.batch_size}, input_dim={args.input_dim}, iters={eff_iters})")
         with tqdm(total=total_cpu_iters, desc="Benchmarking CPU", unit="iter") as pbar:
@@ -383,7 +466,7 @@ def main():
                     'TimeTotalCompiled': None,
                     'MemoryCompiled': None
                 })
-        
+
     if torch.cuda.is_available():
         gpu_name = torch.cuda.get_device_name(0)
         eff_iters = args.num_iters if args.num_iters is not None else 20
@@ -395,7 +478,7 @@ def main():
         run_compiled = args.compile or args.compile_only
         runs_per_config = (1 if run_uncompiled else 0) + (1 if run_compiled else 0)
         total_cuda_iters = len(valid_cuda_configs) * eff_iters * runs_per_config
-        
+
         if args.compile_only:
             format_info = f"{eff_iters} iters (torch.compile only)"
         elif args.compile:
@@ -407,7 +490,7 @@ def main():
         with tqdm(total=total_cuda_iters, desc=f"Benchmarking {gpu_name}", unit="iter") as pbar:
             for cfg in valid_cuda_configs:
                 label = f"{cfg['format']}{cfg['precision']}"
-                
+
                 # Uncompiled benchmark
                 res_entry, res_total, mem = None, None, None
                 if run_uncompiled:
@@ -421,7 +504,7 @@ def main():
                         pbar=pbar, format_label=label
                     )
                     clear_cuda_cache(torch.device('cuda'))
-                
+
                 # Compiled benchmark if requested
                 res_entry_comp, res_total_comp, mem_comp = None, None, None
                 if run_compiled:
@@ -435,7 +518,7 @@ def main():
                         pbar=pbar, format_label=f"{label}-comp"
                     )
                     clear_cuda_cache(torch.device('cuda'))
-                
+
                 results.append({
                     'Platform': gpu_name,
                     'Format': cfg['format'],
@@ -447,7 +530,10 @@ def main():
                     'TimeTotalCompiled': res_total_comp,
                     'MemoryCompiled': mem_comp
                 })
-    
+
+    if not results:
+        print("No benchmarks were run.")
+        return
 
     # Calculate size of Platform name for table formatting
     platform_width = max(20, max(len(r['Platform']) for r in results))
@@ -468,7 +554,7 @@ def main():
         return val
 
     print(f"\n--- Performance Table ({args.model.upper()}) ---")
-    
+
     if args.compile_only:
         print(f"| {'Platform':<{platform_width}} | {'Format':<6} | {'Prec':<4} | {'Compiled Total (ms)':<24} | {'Compiled/entry (ms)':<24} | {'Memory (GB)':<16} |")
         print(f"| :{'-'*(platform_width-1)} | :{'-'*5} | :{'-'*3} | :{'-'*23} | :{'-'*23} | :{'-'*15} |")
@@ -480,7 +566,7 @@ def main():
         # Standard Header with Mean ± Std
         print(f"| {'Platform':<{platform_width}} | {'Format':<6} | {'Prec':<4} | {'Total Time (ms)':<24} | {'ms / entry':<24} | {'Memory (GB)':<16} |")
         print(f"| :{'-'*(platform_width-1)} | :{'-'*5} | :{'-'*3} | :{'-'*23} | :{'-'*23} | :{'-'*15} |")
-    
+
     current_platform = None
     for r in results:
         # Platform display optimization
@@ -496,7 +582,7 @@ def main():
         total_time_str = format_stat(r['TimeTotal'], prec=4)
         entry_time_str = format_stat(r['TimeEntry'], prec=6)
         mem_str = format_stat(r['Memory'], prec=3)
-        
+
         if args.compile_only:
             comp_total_time_str = format_stat(r['TimeTotalCompiled'], prec=4)
             comp_entry_time_str = format_stat(r['TimeEntryCompiled'], prec=6)
@@ -513,23 +599,24 @@ def main():
                 t_comp = get_mean(r['TimeTotalCompiled'])
                 if isinstance(t_uncomp, (float, int)) and isinstance(t_comp, (float, int)) and t_comp > 0:
                     speedup = f"{t_uncomp / t_comp:.2f}x"
-                
+
                 m_uncomp = get_mean(r['Memory'])
                 m_comp = get_mean(r['MemoryCompiled'])
                 if isinstance(m_uncomp, (float, int)) and isinstance(m_comp, (float, int)) and m_comp > 0 and m_uncomp > 0:
                     mem_reduction = f"{m_uncomp / m_comp:.2f}x"
-                
+
                 print(f"| {plat_display:<{platform_width}} | {r['Format']:<6} | {r['Precision']:<4} | {total_time_str:<22} | {entry_time_str:<22} | {mem_str:<14} | {comp_total_time_str:<22} | {comp_entry_time_str:<22} | {mem_comp_str:<14} | {speedup:<8} | {mem_reduction:<10} |")
             else:
                 # Fallback for CPU or cases where compiled failed/was skipped
                 print(f"| {plat_display:<{platform_width}} | {r['Format']:<6} | {r['Precision']:<4} | {total_time_str:<22} | {entry_time_str:<22} | {mem_str:<14} | {'N/A':<22} | {'N/A':<22} | {'N/A':<14} | {'--':<8} | {'--':<10} |")
         else:
             print(f"| {plat_display:<{platform_width}} | {r['Format']:<6} | {r['Precision']:<4} | {total_time_str:<24} | {entry_time_str:<24} | {mem_str:<16} |")
-            
+
         current_platform = r['Platform']
 
     if args.out:
         save_results_to_csv(args.out, results, 'TorchTangents', args.model, args.batch_size, args.input_dim)
+
 
 if __name__ == "__main__":
     main()

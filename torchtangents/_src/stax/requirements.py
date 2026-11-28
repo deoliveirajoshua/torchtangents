@@ -498,9 +498,10 @@ def _inputs_to_kernel(
     diagonal_spatial: Union[bool, Diagonal],
     compute_ntk: bool,
     batch_axis: int,
-    channel_axis: Optional[int],
+    channel_axis: Optional[Union[int, str]],
     mask_constant: Optional[float],
     eps: float = 1e-12,
+    dtype: Optional[torch.dtype] = None,
     **kwargs
 ) -> Kernel:
   if not (isinstance(x1, (np.ndarray, torch.Tensor)) and
@@ -522,6 +523,9 @@ def _inputs_to_kernel(
                   f'input layer is not supported for batching '
                   f'kernels, got batch_axis = {batch_axis}. !!!')
 
+  if channel_axis == 'auto':
+    channel_axis = (-1 % x1.ndim) if x1.ndim == 3 else (1 % x1.ndim)
+
   if channel_axis is None:
     def flatten(x):
       if x is None:
@@ -532,7 +536,7 @@ def _inputs_to_kernel(
     batch_axis, channel_axis = 0, 1
     diagonal_spatial = False
   else:
-    channel_axis %= x1.ndim
+    channel_axis = int(channel_axis) % x1.ndim
 
   def get_x_cov_mask(x):
     if x is None:
@@ -545,7 +549,9 @@ def _inputs_to_kernel(
     x = _get_masked_array(x, mask_constant)
     x, mask = x.masked_value, x.mask
 
-    if not x.is_floating_point():
+    if dtype is not None:
+      x = x.to(dtype)
+    elif not x.is_floating_point():
       x = x.to(torch.get_default_dtype())
 
     if diagonal_batch:

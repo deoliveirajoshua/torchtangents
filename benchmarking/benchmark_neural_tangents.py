@@ -73,6 +73,47 @@ def clear_device_cache(dev=None):
         reset_device_peak_mem(dev)
 
 
+def _build_transformer_jax(d_model=256, n_heads=8, n_layers=4, num_classes=10):
+    def TransformerBlock_jax():
+        AttnBranch = jax_stax.serial(
+            jax_stax.LayerNorm(),
+            jax_stax.GlobalSelfAttention(
+                n_chan_out=d_model,
+                n_chan_key=d_model,
+                n_chan_val=d_model,
+                n_heads=n_heads,
+            ),
+            jax_stax.Dense(d_model),
+        )
+        AttnRes = jax_stax.serial(
+            jax_stax.FanOut(2),
+            jax_stax.parallel(AttnBranch, jax_stax.Identity()),
+            jax_stax.FanInSum(),
+        )
+        MlpBranch = jax_stax.serial(
+            jax_stax.LayerNorm(),
+            jax_stax.Dense(2 * d_model),
+            jax_stax.Gelu(),
+            jax_stax.Dense(d_model),
+        )
+        MlpRes = jax_stax.serial(
+            jax_stax.FanOut(2),
+            jax_stax.parallel(MlpBranch, jax_stax.Identity()),
+            jax_stax.FanInSum(),
+        )
+        return jax_stax.serial(AttnRes, MlpRes)
+
+    blocks = [jax_stax.Dense(d_model)]
+    for _ in range(n_layers):
+        blocks.append(TransformerBlock_jax())
+    blocks.extend([
+        jax_stax.LayerNorm(),
+        jax_stax.GlobalAvgPool(),
+        jax_stax.Dense(num_classes),
+    ])
+    return jax_stax.serial(*blocks)
+
+
 def save_results_to_csv(out_path, results, framework, model, batch_size, input_dim):
     """Export benchmark telemetry and configuration to CSV."""
     parent_dir = os.path.dirname(out_path)
@@ -181,7 +222,8 @@ def run_benchmark(device, dtype, matmul_precision='default', batch_size=128, inp
                   model_type='mlp', use_compile=False, num_iters=None, warmup_iters=None,
                   pbar=None, format_label=""):
     clear_device_cache(device)
-    times = []
+    times_entry = []
+    times_total = []
     mems = []
     try:
         # Enable x64 mode when benchmarking float64, otherwise disable to prevent truncation to float32
@@ -260,6 +302,12 @@ def run_benchmark(device, dtype, matmul_precision='default', batch_size=128, inp
                 x_1 = jax.random.normal(key1, (batch_size, spatial, spatial, 3), dtype=dtype)
                 x_2 = jax.random.normal(key2, (batch_size, spatial, spatial, 3), dtype=dtype)
 
+            elif model_type == 'transformer':
+                seq_len = input_dim
+                _, _, kernel_fn = _build_transformer_jax(d_model=256, n_heads=8, n_layers=4, num_classes=10)
+                x_1 = jax.random.normal(key1, (batch_size, seq_len, 64), dtype=dtype)
+                x_2 = jax.random.normal(key2, (batch_size, seq_len, 64), dtype=dtype)
+
             def _raw_get_ntk(a, b):
                 res = kernel_fn(a, b, get='ntk')
                 if hasattr(res, 'ntk'):
@@ -279,9 +327,9 @@ def run_benchmark(device, dtype, matmul_precision='default', batch_size=128, inp
 
             # Warmup
             if warmup_iters is None:
-                warmup_iters = 1 if (device.platform == 'cpu' and model_type in ('cnn', 'resnet')) else 3
+                warmup_iters = 1 if (device.platform == 'cpu' and model_type in ('cnn', 'resnet', 'transformer')) else 3
             if num_iters is None:
-                num_iters = 5 if (device.platform == 'cpu' and model_type in ('cnn', 'resnet')) else 20
+                num_iters = 5 if (device.platform == 'cpu' and model_type in ('cnn', 'resnet', 'transformer')) else 20
 
             for _ in range(warmup_iters):
                 out = _get_ntk(x_1, x_2)
@@ -365,21 +413,33 @@ def run_benchmark(device, dtype, matmul_precision='default', batch_size=128, inp
 def main():
     parser = argparse.ArgumentParser(description='Run Google Neural Tangents (JAX) benchmarks.')
     parser.add_argument('--batch_size', type=int, default=None, help='Batch size for N_train and N_test')
-    parser.add_argument('--input_dim', type=int, default=None, help='Input feature dimension or spatial size for CNNs')
-    parser.add_argument('--model', type=str, choices=['mlp', 'cnn', 'resnet'], default='mlp', help='Model architecture to benchmark')
+    parser.add_argument('--input_dim', type=int, default=None, help='Input feature dimension, spatial size for CNNs, or sequence length for Transformers')
+    parser.add_argument('--model', type=str, choices=['mlp', 'cnn', 'resnet', 'transformer'], default='mlp', help='Model architecture to benchmark')
     parser.add_argument('-n', '--num_iters', '--iters', type=int, default=None, dest='num_iters', help='Number of benchmark iterations')
     parser.add_argument('--warmup_iters', type=int, default=None, help='Number of warmup iterations')
     parser.add_argument('--skip_cpu', action='store_true', help='Skip CPU benchmarking')
     parser.add_argument('--compile', '--jit', action='store_true', dest='compile', help='Also run and compare with jax.jit compilation')
     parser.add_argument('--compile_only', '--jit_only', action='store_true', dest='compile_only', help='Only run jax.jit compiled benchmarks (skips uncompiled runs)')
+    parser.add_argument('--precisions', nargs='+', type=str, default=['FP16', 'BF16', 'FP32', 'TF32', 'FP64'], help='Precisions to benchmark (choices: FP16, BF16, FP32, TF32, FP64)')
     parser.add_argument('-o', '--out', type=str, default=None, help='Path to output CSV file to save benchmark results')
     args = parser.parse_args()
+    selected_precisions = {p.upper() for p in args.precisions}
 
-    # Model-specific defaults if not explicitly provided
+    # Model-specific defaults if not explicitly provided (matches OPT2026 paper configs)
     if args.batch_size is None:
-        args.batch_size = 128 if args.model == 'mlp' else (8 if args.model == 'cnn' else 4)
+        if args.model == 'mlp':
+            args.batch_size = 128
+        elif args.model == 'transformer':
+            args.batch_size = 16
+        else:
+            # cnn & resnet default to batch_size=4
+            args.batch_size = 4
     if args.input_dim is None:
-        args.input_dim = 64 if args.model == 'mlp' else (16 if args.model == 'cnn' else 32)
+        if args.model == 'mlp':
+            args.input_dim = 64
+        else:
+            # cnn & resnet default to 32x32 spatial; transformer defaults to seq_len=32
+            args.input_dim = 32
 
     cpu_device = jax.devices('cpu')[0]
 
@@ -400,23 +460,29 @@ def main():
     # Therefore, FP16 and BF16 in Neural Tangents execute computation in float32 precision.
     # float64 requires dynamic toggling of jax_enable_x64 (otherwise JAX silently truncates to float32).
     configs = [
-        {'format': 'FP', 'precision': 16, 'dtype': jnp.float16, 'matmul_precision': 'default'},
-        {'format': 'FP', 'precision': 32, 'dtype': jnp.float32, 'matmul_precision': 'default'},
-        {'format': 'FP', 'precision': 64, 'dtype': jnp.float64, 'matmul_precision': 'default'},
+        cfg for cfg in [
+            {'format': 'FP', 'precision': 16, 'dtype': jnp.float16, 'matmul_precision': 'default'},
+            {'format': 'FP', 'precision': 32, 'dtype': jnp.float32, 'matmul_precision': 'default'},
+            {'format': 'FP', 'precision': 64, 'dtype': jnp.float64, 'matmul_precision': 'default'},
+        ]
+        if f"{cfg['format']}{cfg['precision']}" in selected_precisions
     ]
 
     gpu_configs = [
-        {'format': 'FP', 'precision': 16, 'dtype': jnp.float16, 'matmul_precision': 'default'},
-        {'format': 'BF', 'precision': 16, 'dtype': jnp.bfloat16, 'matmul_precision': 'default'},
-        {'format': 'FP', 'precision': 32, 'dtype': jnp.float32, 'matmul_precision': 'highest'},
-        {'format': 'TF', 'precision': 32, 'dtype': jnp.float32, 'matmul_precision': 'tensorfloat32'},
-        {'format': 'FP', 'precision': 64, 'dtype': jnp.float64, 'matmul_precision': 'default'},
+        cfg for cfg in [
+            {'format': 'FP', 'precision': 16, 'dtype': jnp.float16, 'matmul_precision': 'default'},
+            {'format': 'BF', 'precision': 16, 'dtype': jnp.bfloat16, 'matmul_precision': 'default'},
+            {'format': 'FP', 'precision': 32, 'dtype': jnp.float32, 'matmul_precision': 'highest'},
+            {'format': 'TF', 'precision': 32, 'dtype': jnp.float32, 'matmul_precision': 'tensorfloat32'},
+            {'format': 'FP', 'precision': 64, 'dtype': jnp.float64, 'matmul_precision': 'default'},
+        ]
+        if f"{cfg['format']}{cfg['precision']}" in selected_precisions
     ]
 
     results = []
 
     if not args.skip_cpu:
-        eff_iters = args.num_iters if args.num_iters is not None else (5 if args.model in ('cnn', 'resnet') else 20)
+        eff_iters = args.num_iters if args.num_iters is not None else (5 if args.model in ('cnn', 'resnet', 'transformer') else 20)
         run_uncompiled = not args.compile_only
         run_compiled = args.compile or args.compile_only
         runs_per_config = (1 if run_uncompiled else 0) + (1 if run_compiled else 0)
@@ -614,4 +680,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

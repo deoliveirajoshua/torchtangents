@@ -8,6 +8,9 @@ from ._src.convert import (
     register_conversion,
     kernel,
     empirical_ntk,
+    layer_kernels,
+    LayerKernelInfo,
+    conversion_config,
 )
 
 __all__ = [
@@ -20,4 +23,7 @@ __all__ = [
     'register_conversion',
     'kernel',
     'empirical_ntk',
+    'layer_kernels',
+    'LayerKernelInfo',
+    'conversion_config',
 ]

@@ -8,49 +8,173 @@ from typing import Callable, Any, Optional, Tuple, Sequence
 from ..utils.kernel import Kernel
 
 
-def compute_empirical_ntk(model: nn.Module, x1: torch.Tensor, x2: Optional[torch.Tensor] = None) -> torch.Tensor:
+def compute_empirical_ntk(
+    model: nn.Module,
+    x1: torch.Tensor,
+    x2: Optional[torch.Tensor] = None,
+    *,
+    diagonal_outputs: bool = False,
+) -> torch.Tensor:
     """
     Computes the empirical (finite-width) NTK for any PyTorch nn.Module from its current parameters.
-    
+
     Args:
-        model: Any PyTorch nn.Module.
-        x1: Training inputs (N_train x Features).
-        x2: Testing inputs (N_test x Features). If None, computes self-NTK (x1, x1).
-        
+        model: Any PyTorch nn.Module (supports both continuous float inputs and discrete LongTensor token IDs).
+        x1: Training inputs `(B1, ...)`.
+        x2: Testing inputs `(B2, ...)`. If None, computes self-NTK `(x1, x1)`.
+        diagonal_outputs: If True, averages over the output channel diagonal `(O, O)` to return
+            the scalar-per-channel empirical NTK of shape `(B1, B2)` (for 2D outputs) or
+            `(B1, B2, T1, T2, ...)` (for 3D+ sequence/spatial outputs), directly matching `tt.kernel(...).ntk`.
+
     Returns:
-        Empirical NTK tensor of shape (N_train, N_test, Out_dim, Out_dim).
+        Empirical NTK tensor of shape `(B1, B2, *zipped_spatial, Out_dim, Out_dim)`
+        (or `(B1, B2, *zipped_spatial)` when `diagonal_outputs=True`).
     """
     import torch.func as func
+    from ..utils import utils as _utils
+
+    same_inputs = (x2 is None) or (x1 is x2)
     if x2 is None:
         x2 = x1
-        
-    params = dict(model.named_parameters())
-    
+
+    params = {k: v for k, v in model.named_parameters() if v.requires_grad}
+
     def fnet_single(p, x):
-        return func.functional_call(model, p, x.unsqueeze(0)).squeeze(0)
-        
+        out = func.functional_call(model, p, x.unsqueeze(0))
+        if isinstance(out, tuple):
+            out = out[0]
+        return out.squeeze(0)
+
     jacobian_fn = func.jacrev(fnet_single, argnums=0)
-    
+
+    from contextlib import nullcontext
+    try:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+        sdpa_ctx = lambda: sdpa_kernel(SDPBackend.MATH)
+    except Exception:
+        sdpa_ctx = nullcontext
+
     was_training = getattr(model, 'training', False)
     if hasattr(model, 'eval'):
         model.eval()
     try:
-        J1_dict = func.vmap(jacobian_fn, in_dims=(None, 0))(params, x1)
-        J2_dict = func.vmap(jacobian_fn, in_dims=(None, 0))(params, x2)
+        with sdpa_ctx():
+            with torch.no_grad():
+                sample_out1 = fnet_single(params, x1[0])
+                sample_out2 = sample_out1 if same_inputs else fnet_single(params, x2[0])
+            out_shape1 = tuple(sample_out1.shape)
+            out_shape2 = tuple(sample_out2.shape)
+            out_ndim = len(out_shape1)
+            total_params = sum(p.numel() for p in params.values())
+            total_model_params = max(total_params, sum(p.numel() for p in model.parameters()))
+            out_elems1 = math.prod(out_shape1)
+
+            # Memory-safe chunked VJP path when full Jacobian `(B * out_elems * P)` exceeds ~25M floats
+            if x1.shape[0] * out_elems1 * total_model_params > 25_000_000:
+                b1 = x1.shape[0]
+                b2 = x2.shape[0]
+                out_c = out_shape1[-1]
+                sp1 = out_shape1[:-1]
+                sp2 = out_shape2[:-1]
+                s1_flat = math.prod(sp1) if sp1 else 1
+                s2_flat = math.prod(sp2) if sp2 else 1
+
+                def _batched_fnet(p, xb):
+                    y = func.functional_call(model, p, xb)
+                    if isinstance(y, tuple):
+                        y = y[0]
+                    return y.reshape(xb.shape[0], -1, out_c)
+
+                if diagonal_outputs:
+                    # Exact trace `(1/O) sum_o J_{1,o} J_{2,o}^T` iterating one output channel `o` at a time:
+                    # only `B * S` VJPs per channel instead of materializing `B * S * O * P`!
+                    gram_accum = torch.zeros((b1, b2, s1_flat, s2_flat), device=x1.device, dtype=sample_out1.dtype)
+                    y1, vjp1 = func.vjp(lambda p: _batched_fnet(p, x1), params)
+                    if same_inputs:
+                        y2, vjp2 = y1, vjp1
+                    else:
+                        y2, vjp2 = func.vjp(lambda p: _batched_fnet(p, x2), params)
+
+                    eye_bs1 = torch.eye(b1 * s1_flat, device=x1.device, dtype=y1.dtype).reshape(b1 * s1_flat, b1, s1_flat)
+                    eye_bs2 = eye_bs1 if same_inputs else torch.eye(b2 * s2_flat, device=x2.device, dtype=y2.dtype).reshape(b2 * s2_flat, b2, s2_flat)
+
+                    # Chunk over `b * s` rows so GPU runs in vectorized batches without exceeding VRAM
+                    budget = 256_000_000 if x1.is_cuda else 100_000_000
+                    row_chunk = max(1, min(8, max(b1 * s1_flat, b2 * s2_flat), budget // max(total_model_params, 1)))
+                    for o_idx in range(out_c):
+                        g1_chunks = []
+                        for r0 in range(0, b1 * s1_flat, row_chunk):
+                            cot1 = torch.zeros((min(row_chunk, b1 * s1_flat - r0), b1, s1_flat, out_c), device=x1.device, dtype=y1.dtype)
+                            cot1[..., o_idx] = eye_bs1[r0:r0 + cot1.shape[0]]
+                            (g_dict,) = func.vmap(vjp1)(cot1)
+                            g1_chunks.append({k: v.reshape(cot1.shape[0], -1) for k, v in g_dict.items()})
+
+                        if same_inputs:
+                            g2_chunks = g1_chunks
+                        else:
+                            g2_chunks = []
+                            for r0 in range(0, b2 * s2_flat, row_chunk):
+                                cot2 = torch.zeros((min(row_chunk, b2 * s2_flat - r0), b2, s2_flat, out_c), device=x2.device, dtype=y2.dtype)
+                                cot2[..., o_idx] = eye_bs2[r0:r0 + cot2.shape[0]]
+                                (g_dict,) = func.vmap(vjp2)(cot2)
+                                g2_chunks.append({k: v.reshape(cot2.shape[0], -1) for k, v in g_dict.items()})
+
+                        block_rows = []
+                        for c1_dict in g1_chunks:
+                            block_cols = []
+                            for c2_dict in g2_chunks:
+                                sub = sum(torch.matmul(c1_dict[k], c2_dict[k].T) for k in params.keys())
+                                block_cols.append(sub)
+                            block_rows.append(torch.cat(block_cols, dim=1))
+                        gram_o = torch.cat(block_rows, dim=0).reshape(b1, s1_flat, b2, s2_flat).permute(0, 2, 1, 3)
+                        gram_accum = gram_accum + gram_o / float(out_c)
+
+                    if out_ndim == 1:
+                        return gram_accum.squeeze(-1).squeeze(-1)
+                    if len(sp1) > 1 or len(sp2) > 1:
+                        return _utils.zip_axes(gram_accum.reshape((b1, b2) + sp1 + sp2), 2)
+                    return gram_accum
+
+            J1_dict = func.vmap(jacobian_fn, in_dims=(None, 0))(params, x1)
+            J2_dict = J1_dict if same_inputs else func.vmap(jacobian_fn, in_dims=(None, 0))(params, x2)
     finally:
         if hasattr(model, 'train'):
             model.train(was_training)
-    
-    def flatten_jacs(j_dict):
+
+    def flatten_jacs(j_dict, b_sz: int, out_sh: tuple[int, ...]):
         flat_jacs = []
-        for k, v in j_dict.items():
-            flat_jacs.append(v.view(v.shape[0], v.shape[1], -1))
+        lead_ndim = 1 + len(out_sh)
+        for v in j_dict.values():
+            flat_jacs.append(v.reshape(*v.shape[:lead_ndim], -1))
         return torch.cat(flat_jacs, dim=-1)
-        
-    J1 = flatten_jacs(J1_dict)  # (N_train, Out_dim, P)
-    J2 = flatten_jacs(J2_dict)  # (N_test, Out_dim, P)
-    
-    return torch.einsum('nop,mqp->nmoq', J1, J2)
+
+    J1 = flatten_jacs(J1_dict, x1.shape[0], out_shape1)
+    J2 = J1 if same_inputs else flatten_jacs(J2_dict, x2.shape[0], out_shape2)
+
+    if out_ndim == 1:
+        if diagonal_outputs:
+            return torch.einsum('nop,mop->nm', J1, J2) / float(out_shape1[0])
+        return torch.einsum('nop,mqp->nmoq', J1, J2)
+
+    # Sequence / spatial outputs: e.g. (B, T, Out_dim) -> sample out_shape = (T, Out_dim)
+    sp1 = out_shape1[:-1]
+    sp2 = out_shape2[:-1]
+    out_c1 = out_shape1[-1]
+    out_c2 = out_shape2[-1]
+    J1_s = J1.reshape(x1.shape[0], math.prod(sp1), out_c1, -1)
+    J2_s = J1_s if same_inputs else J2.reshape(x2.shape[0], math.prod(sp2), out_c2, -1)
+
+    if diagonal_outputs:
+        raw = torch.einsum('nsop,mtop->nmst', J1_s, J2_s) / float(out_c1)
+        if len(sp1) > 1 or len(sp2) > 1:
+            raw = _utils.zip_axes(raw.reshape((x1.shape[0], x2.shape[0]) + sp1 + sp2), 2)
+        return raw
+
+    raw = torch.einsum('nsop,mtqp->nmstoq', J1_s, J2_s)
+    if len(sp1) > 1 or len(sp2) > 1:
+        unpacked = raw.reshape((x1.shape[0], x2.shape[0]) + sp1 + sp2 + (out_c1, out_c2))
+        raw = _utils.zip_axes(unpacked, 2, 2 + len(sp1) + len(sp2))
+    return raw
 
 
 class StaxModuleMixin:
@@ -280,25 +404,49 @@ class Repeat(nn.ModuleList, StaxModuleMixin):
         return x
 
 class Linear(nn.Linear, StaxModuleMixin):
-    def __init__(self, in_features, out_features, W_std=1.0, b_std=0.0, parameterization='ntk', bias: Optional[bool] = None):
+    def __init__(self, in_features, out_features, W_std=1.0, b_std=0.0, parameterization='ntk', bias: Optional[bool] = None, channel_axis: int = -1):
         if bias is False:
             b_std = None
         elif bias is True and b_std is None:
             b_std = 1.0
         nn.Linear.__init__(self, in_features, out_features, bias=(b_std is not None))
         self.W_std, self.b_std, self.parameterization = W_std, b_std, parameterization
+        self.channel_axis = channel_axis
         from torchtangents import stax
-        self.setup_stax_module(stax.Linear(out_features, W_std=W_std, b_std=b_std, parameterization=parameterization), 
-                               input_shape=(in_features,), register_params=False)
+        self.setup_stax_module(
+            stax.Linear(out_features, W_std=W_std, b_std=b_std, parameterization=parameterization, channel_axis=channel_axis),
+            input_shape=(in_features,),
+            register_params=False,
+        )
         with torch.no_grad():
             self.weight.normal_(0, 1)
-            if self.bias is not None: self.bias.normal_(0, 1)
+            if self.bias is not None:
+                self.bias.normal_(0, 1)
+
+    def inf_kernel(self, x1, x2=None, get=None, **kwargs):
+        from torchtangents import stax
+        has_w = bool(self.weight.requires_grad)
+        has_b = bool(self.bias is not None and self.bias.requires_grad)
+        stax_lin = stax.Linear(
+            self.out_features,
+            W_std=self.W_std,
+            b_std=self.b_std,
+            channel_axis=self.channel_axis,
+            parameterization=self.parameterization,
+            has_trainable_weight=has_w,
+            has_trainable_bias=has_b,
+        )
+        if not isinstance(x1, Kernel) and hasattr(x1, 'ndim') and x1.ndim >= 3 and 'channel_axis' not in kwargs:
+            kwargs['channel_axis'] = self.channel_axis
+        return stax_lin.kernel_fn(x1, x2, get=get, **kwargs)
 
     def forward(self, x, **kwargs):
-        if isinstance(x, Kernel): return self.inf_kernel(x, **kwargs)
+        if isinstance(x, Kernel):
+            return self.inf_kernel(x, **kwargs)
         if self.parameterization == 'ntk':
             res = F.linear(x, self.weight, None) * (self.W_std / (self.in_features ** 0.5))
-            if self.bias is not None and self.b_std is not None: res = res + self.bias * self.b_std
+            if self.bias is not None and self.b_std is not None:
+                res = res + self.bias * self.b_std
             return res
         return super().forward(x)
 
@@ -353,26 +501,26 @@ class _ConvBase(_ConvNd, StaxModuleMixin):
                 b_shape[1] = out.shape[1]
                 out = out + self.bias.view(b_shape) * self.b_std
             return out
-        return super().forward(x)
+        return self._conv_forward(x, self.weight, self.bias)
 
 class Conv1d(_ConvBase): 
-    def __init__(self, in_channels, out_channels, kernel_size, strides=None, padding='SAME', W_std=1.0, b_std=0.0, stride=None, bias=None):
-        super().__init__(1, in_channels, out_channels, kernel_size, strides, padding, W_std, b_std, stride=stride, bias=bias)
+    def __init__(self, in_channels, out_channels, kernel_size, strides=None, padding='SAME', W_std=1.0, b_std=0.0, parameterization='ntk', stride=None, bias=None):
+        super().__init__(1, in_channels, out_channels, kernel_size, strides, padding, W_std, b_std, parameterization=parameterization, stride=stride, bias=bias)
 class Conv2d(_ConvBase): 
-    def __init__(self, in_channels, out_channels, kernel_size, strides=None, padding='SAME', W_std=1.0, b_std=0.0, stride=None, bias=None):
-        super().__init__(2, in_channels, out_channels, kernel_size, strides, padding, W_std, b_std, stride=stride, bias=bias)
+    def __init__(self, in_channels, out_channels, kernel_size, strides=None, padding='SAME', W_std=1.0, b_std=0.0, parameterization='ntk', stride=None, bias=None):
+        super().__init__(2, in_channels, out_channels, kernel_size, strides, padding, W_std, b_std, parameterization=parameterization, stride=stride, bias=bias)
 class Conv3d(_ConvBase): 
-    def __init__(self, in_channels, out_channels, kernel_size, strides=None, padding='SAME', W_std=1.0, b_std=0.0, stride=None, bias=None):
-        super().__init__(3, in_channels, out_channels, kernel_size, strides, padding, W_std, b_std, stride=stride, bias=bias)
+    def __init__(self, in_channels, out_channels, kernel_size, strides=None, padding='SAME', W_std=1.0, b_std=0.0, parameterization='ntk', stride=None, bias=None):
+        super().__init__(3, in_channels, out_channels, kernel_size, strides, padding, W_std, b_std, parameterization=parameterization, stride=stride, bias=bias)
 class ConvTranspose1d(_ConvBase): 
-    def __init__(self, in_channels, out_channels, kernel_size, strides=None, padding='SAME', W_std=1.0, b_std=0.0, stride=None, bias=None):
-        super().__init__(1, in_channels, out_channels, kernel_size, strides, padding, W_std, b_std, is_transpose=True, stride=stride, bias=bias)
+    def __init__(self, in_channels, out_channels, kernel_size, strides=None, padding='SAME', W_std=1.0, b_std=0.0, parameterization='ntk', stride=None, bias=None):
+        super().__init__(1, in_channels, out_channels, kernel_size, strides, padding, W_std, b_std, parameterization=parameterization, is_transpose=True, stride=stride, bias=bias)
 class ConvTranspose2d(_ConvBase): 
-    def __init__(self, in_channels, out_channels, kernel_size, strides=None, padding='SAME', W_std=1.0, b_std=0.0, stride=None, bias=None):
-        super().__init__(2, in_channels, out_channels, kernel_size, strides, padding, W_std, b_std, is_transpose=True, stride=stride, bias=bias)
+    def __init__(self, in_channels, out_channels, kernel_size, strides=None, padding='SAME', W_std=1.0, b_std=0.0, parameterization='ntk', stride=None, bias=None):
+        super().__init__(2, in_channels, out_channels, kernel_size, strides, padding, W_std, b_std, parameterization=parameterization, is_transpose=True, stride=stride, bias=bias)
 class ConvTranspose3d(_ConvBase): 
-    def __init__(self, in_channels, out_channels, kernel_size, strides=None, padding='SAME', W_std=1.0, b_std=0.0, stride=None, bias=None):
-        super().__init__(3, in_channels, out_channels, kernel_size, strides, padding, W_std, b_std, is_transpose=True, stride=stride, bias=bias)
+    def __init__(self, in_channels, out_channels, kernel_size, strides=None, padding='SAME', W_std=1.0, b_std=0.0, parameterization='ntk', stride=None, bias=None):
+        super().__init__(3, in_channels, out_channels, kernel_size, strides, padding, W_std, b_std, parameterization=parameterization, is_transpose=True, stride=stride, bias=bias)
 
 class ReLU(nn.ReLU, StaxModuleMixin):
     def __init__(self):
@@ -508,13 +656,341 @@ class SumPool3d(_PoolBase):
         return F.avg_pool3d(x, self.kernel_size, self.stride, p) * math.prod(self.kernel_size)
 
 class LayerNorm(nn.LayerNorm, StaxModuleMixin):
-    def __init__(self, normalized_shape, eps=1e-12, elementwise_affine=True):
-        super().__init__(normalized_shape, eps, elementwise_affine)
+    def __init__(self, normalized_shape, eps=1e-12, elementwise_affine=True, bias=True, W_std=1.0, b_std=None, parameterization='ntk'):
+        super().__init__(normalized_shape, eps=eps, elementwise_affine=elementwise_affine, bias=bias)
+        self.W_std = W_std
+        self.b_std = b_std
+        self.parameterization = parameterization
+        norm_ndim = len(self.normalized_shape)
+        axes = tuple(range(-norm_ndim, 0))
         from torchtangents import stax
-        self.setup_stax_module(stax.LayerNorm(eps=eps), register_params=False)
+        self.setup_stax_module(
+            stax.LayerNorm(axis=axes, eps=eps, channel_axis=-1, W_std=W_std, b_std=b_std, parameterization=parameterization),
+            register_params=False,
+        )
+
+    def inf_kernel(self, x1, x2=None, get=None, **kwargs):
+        from torchtangents import stax
+        norm_ndim = len(self.normalized_shape)
+        has_w = bool(self.elementwise_affine and self.weight is not None and self.weight.requires_grad)
+        has_b = bool(self.elementwise_affine and self.bias is not None and self.bias.requires_grad)
+        if isinstance(x1, Kernel):
+            ndim = len(x1.shape1)
+            axes = tuple(range(ndim - norm_ndim, ndim))
+            if (x1.channel_axis % ndim) not in axes:
+                axes = (x1.channel_axis % ndim,) + axes
+            k_in = x1 if bool(x1.is_gaussian) else x1.replace(is_gaussian=True)
+            ln = stax.LayerNorm(
+                axis=axes,
+                eps=self.eps,
+                batch_axis=x1.batch_axis,
+                channel_axis=x1.channel_axis,
+                W_std=self.W_std,
+                b_std=self.b_std,
+                parameterization=self.parameterization,
+                has_trainable_weight=has_w,
+                has_trainable_bias=has_b,
+            )
+            return ln.kernel_fn(k_in, get=get, **kwargs)
+        if hasattr(x1, 'ndim') and x1.ndim >= 3 and 'channel_axis' not in kwargs:
+            kwargs['channel_axis'] = -1
+        k_in = Kernel.from_inputs(
+            x1,
+            x2,
+            compute_ntk=(get is None) or ('ntk' in get),
+            channel_axis=kwargs.pop('channel_axis', -1),
+            **kwargs,
+        ).replace(is_gaussian=True)
+        return self.inf_kernel(k_in, get=get)
+
     def forward(self, x, **kwargs):
-        if isinstance(x, Kernel): return self.inf_kernel(x, **kwargs)
+        if isinstance(x, Kernel):
+            return self.inf_kernel(x, **kwargs)
         return super().forward(x)
+
+
+_RMSNormBase = getattr(nn, 'RMSNorm', nn.Module)
+
+
+class RMSNorm(_RMSNormBase, StaxModuleMixin):
+    def __init__(self, normalized_shape, eps: Optional[float] = 1e-6, elementwise_affine: bool = True, W_std: float = 1.0, parameterization: str = 'ntk'):
+        eff_eps = 1e-6 if eps is None else float(eps)
+        if _RMSNormBase is not nn.Module:
+            super().__init__(normalized_shape, eps=eff_eps, elementwise_affine=elementwise_affine)
+        else:
+            nn.Module.__init__(self)
+            if isinstance(normalized_shape, int):
+                normalized_shape = (normalized_shape,)
+            self.normalized_shape = tuple(normalized_shape)
+            self.eps = eff_eps
+            self.elementwise_affine = elementwise_affine
+            if elementwise_affine:
+                self.weight = nn.Parameter(torch.ones(self.normalized_shape))
+            else:
+                self.register_parameter('weight', None)
+        self.W_std = W_std
+        self.parameterization = parameterization
+        norm_ndim = len(self.normalized_shape)
+        axes = tuple(range(-norm_ndim, 0))
+        from torchtangents import stax
+        self.setup_stax_module(
+            stax.RMSNorm(axis=axes, eps=eff_eps, channel_axis=-1, W_std=W_std, parameterization=parameterization),
+            register_params=False,
+        )
+
+    def inf_kernel(self, x1, x2=None, get=None, **kwargs):
+        from torchtangents import stax
+        eff_eps = 1e-6 if self.eps is None else float(self.eps)
+        norm_ndim = len(self.normalized_shape)
+        has_w = bool(self.elementwise_affine and self.weight is not None and self.weight.requires_grad)
+        if isinstance(x1, Kernel):
+            ndim = len(x1.shape1)
+            axes = tuple(range(ndim - norm_ndim, ndim))
+            if (x1.channel_axis % ndim) not in axes:
+                axes = (x1.channel_axis % ndim,) + axes
+            k_in = x1 if bool(x1.is_gaussian) else x1.replace(is_gaussian=True)
+            rn = stax.RMSNorm(
+                axis=axes,
+                eps=eff_eps,
+                batch_axis=x1.batch_axis,
+                channel_axis=x1.channel_axis,
+                W_std=self.W_std,
+                parameterization=self.parameterization,
+                has_trainable_weight=has_w,
+            )
+            return rn.kernel_fn(k_in, get=get, **kwargs)
+        k_in = Kernel.from_inputs(
+            x1,
+            x2,
+            compute_ntk=(get is None) or ('ntk' in get),
+            channel_axis=kwargs.pop('channel_axis', -1),
+            **kwargs,
+        ).replace(is_gaussian=True)
+        return self.inf_kernel(k_in, get=get)
+
+    def forward(self, x, **kwargs):
+        if isinstance(x, Kernel):
+            return self.inf_kernel(x, **kwargs)
+        if _RMSNormBase is not nn.Module:
+            return super().forward(x)
+        axes = tuple(range(-len(self.normalized_shape), 0))
+        out = x * torch.rsqrt(torch.mean(x ** 2, dim=axes, keepdim=True) + self.eps)
+        return (out * self.weight) if self.weight is not None else out
+
+
+class Embedding(nn.Embedding, StaxModuleMixin):
+    def __init__(self, num_embeddings: int, embedding_dim: int, padding_idx: Optional[int] = None, W_std: float = 1.0, parameterization: str = 'ntk', **kwargs):
+        nn.Embedding.__init__(self, num_embeddings, embedding_dim, padding_idx=padding_idx, **kwargs)
+        self.W_std = W_std
+        self.parameterization = parameterization
+        from torchtangents import stax
+        self.setup_stax_module(
+            stax.Embedding(
+                vocab_size=num_embeddings,
+                out_dim=embedding_dim,
+                W_std=W_std,
+                parameterization=parameterization,
+                padding_idx=padding_idx,
+                channel_axis=-1,
+            ),
+            input_shape=(1,),
+            register_params=False,
+        )
+
+    def inf_kernel(self, x1, x2=None, get=None, **kwargs):
+        from ..utils.kernel import TokenInput
+        from torchtangents import stax
+        stax_emb = stax.Embedding(
+            vocab_size=self.num_embeddings,
+            out_dim=self.embedding_dim,
+            W_std=self.W_std,
+            parameterization=self.parameterization,
+            padding_idx=self.padding_idx,
+            channel_axis=-1,
+            has_trainable_weight=bool(self.weight.requires_grad),
+        )
+        if isinstance(x1, TokenInput):
+            return stax_emb.kernel_fn(
+                x1.x1,
+                x1.x2,
+                get=get,
+                diagonal_batch=x1.diagonal_batch,
+                diagonal_spatial=x1.diagonal_spatial,
+                dtype=x1.dtype,
+            )
+        return stax_emb.kernel_fn(x1, x2, get=get, **kwargs)
+
+    def forward(self, x, **kwargs):
+        from ..utils.kernel import TokenInput
+        if isinstance(x, TokenInput):
+            return self.inf_kernel(x, **kwargs)
+        out = super().forward(x)
+        if self.parameterization == 'ntk' and self.W_std != 1.0:
+            out = out * self.W_std
+        return out
+
+
+class MultiheadAttention(nn.MultiheadAttention, StaxModuleMixin):
+    def __init__(
+        self,
+        embed_dim: int,
+        num_heads: int,
+        dropout: float = 0.0,
+        bias: bool = True,
+        add_bias_kv: bool = False,
+        add_zero_attn: bool = False,
+        kdim: Optional[int] = None,
+        vdim: Optional[int] = None,
+        batch_first: bool = False,
+        device=None,
+        dtype=None,
+    ):
+        nn.MultiheadAttention.__init__(
+            self,
+            embed_dim=embed_dim,
+            num_heads=num_heads,
+            dropout=dropout,
+            bias=bias,
+            add_bias_kv=add_bias_kv,
+            add_zero_attn=add_zero_attn,
+            kdim=kdim,
+            vdim=vdim,
+            batch_first=batch_first,
+            device=device,
+            dtype=dtype,
+        )
+        from torchtangents import stax
+        b_ax = 0 if batch_first else 1
+        self.setup_stax_module(
+            stax.GlobalSelfAttention(
+                n_chan_out=embed_dim,
+                n_chan_key=embed_dim // num_heads,
+                n_chan_val=embed_dim // num_heads,
+                n_heads=num_heads,
+                linear_scaling=False,
+                batch_axis=b_ax,
+                channel_axis=-1,
+            ),
+            register_params=False,
+        )
+
+    def _mha_kernel(
+        self,
+        q: Kernel,
+        k: Optional[Kernel] = None,
+        v: Optional[Kernel] = None,
+        key_padding_mask: Optional[torch.Tensor] = None,
+        attn_mask: Optional[torch.Tensor] = None,
+        is_causal: bool = False,
+    ) -> Kernel:
+        if k is None:
+            k = q
+        if v is None:
+            v = q
+        expected_b = 0 if self.batch_first else 1
+        if q.batch_axis != expected_b and len(q.shape1) == 3:
+            q = q.transpose(0, 1)
+            k = k.transpose(0, 1)
+            v = v.transpose(0, 1)
+
+        k_out, _ = F.multi_head_attention_forward(
+            q, k, v,
+            self.embed_dim,
+            self.num_heads,
+            self.in_proj_weight,
+            self.in_proj_bias,
+            self.bias_k,
+            self.bias_v,
+            self.add_zero_attn,
+            self.dropout,
+            self.out_proj.weight,
+            self.out_proj.bias,
+            training=self.training,
+            key_padding_mask=key_padding_mask,
+            need_weights=False,
+            attn_mask=attn_mask,
+            use_separate_proj_weight=not self._qkv_same_embed_dim,
+            q_proj_weight=self.q_proj_weight,
+            k_proj_weight=self.k_proj_weight,
+            v_proj_weight=self.v_proj_weight,
+            is_causal=is_causal,
+        )
+        return k_out
+
+    def inf_kernel(self, x1, x2=None, get=None, **kwargs):
+        from torchtangents import stax
+        key = kwargs.pop('key', None)
+        value = kwargs.pop('value', None)
+        key_padding_mask = kwargs.pop('key_padding_mask', None)
+        attn_mask = kwargs.pop('attn_mask', None)
+        is_causal = kwargs.pop('is_causal', False)
+        kwargs.pop('need_weights', None)
+        kwargs.pop('average_attn_weights', None)
+
+        if isinstance(x1, Kernel) and x2 is None:
+            k_out = self._mha_kernel(
+                x1,
+                k=key if isinstance(key, Kernel) else x1,
+                v=value if isinstance(value, Kernel) else x1,
+                key_padding_mask=key_padding_mask,
+                attn_mask=attn_mask,
+                is_causal=is_causal,
+            )
+            return stax.Identity().kernel_fn(k_out, get=get) if get is not None else k_out
+
+        b_ax = 0 if self.batch_first else 1
+        compute_ntk = (get is None) or ('ntk' in get)
+        k_in = Kernel.from_inputs(
+            x1,
+            x2,
+            compute_ntk=compute_ntk,
+            batch_axis=kwargs.pop('batch_axis', b_ax),
+            channel_axis=kwargs.pop('channel_axis', -1),
+            **kwargs,
+        )
+        k_out = self._mha_kernel(
+            k_in,
+            key_padding_mask=key_padding_mask,
+            attn_mask=attn_mask,
+            is_causal=is_causal,
+        )
+        return stax.Identity().kernel_fn(k_out, get=get) if get is not None else k_out
+
+    def forward(
+        self,
+        query,
+        key=None,
+        value=None,
+        key_padding_mask: Optional[torch.Tensor] = None,
+        need_weights: bool = True,
+        attn_mask: Optional[torch.Tensor] = None,
+        average_attn_weights: bool = True,
+        is_causal: bool = False,
+    ):
+        if isinstance(query, Kernel):
+            k_out = self._mha_kernel(
+                query,
+                k=key if isinstance(key, Kernel) else query,
+                v=value if isinstance(value, Kernel) else query,
+                key_padding_mask=key_padding_mask,
+                attn_mask=attn_mask,
+                is_causal=is_causal,
+            )
+            return k_out, None
+        if key is None:
+            key = query
+        if value is None:
+            value = query
+        return super().forward(
+            query,
+            key,
+            value,
+            key_padding_mask=key_padding_mask,
+            need_weights=need_weights,
+            attn_mask=attn_mask,
+            average_attn_weights=average_attn_weights,
+            is_causal=is_causal,
+        )
 
 class ABReLU(nn.Module, StaxModuleMixin):
     def __init__(self, a, b, do_stabilize=False):
@@ -614,6 +1090,26 @@ class SigmoidLike(nn.Module, StaxModuleMixin):
     def forward(self, x, **kwargs):
         if isinstance(x, Kernel): return self.inf_kernel(x, **kwargs)
         return torch.sigmoid(x)
+
+
+class SiLU(nn.SiLU, StaxModuleMixin):
+    def __init__(self, inplace: bool = False):
+        super().__init__(inplace=inplace)
+        from torchtangents import stax
+        self.setup_stax_module(stax.SiLU(), register_params=False)
+    def forward(self, x, **kwargs):
+        if isinstance(x, Kernel): return self.inf_kernel(x, **kwargs)
+        return super().forward(x)
+
+
+class Tanh(nn.Tanh, StaxModuleMixin):
+    def __init__(self):
+        super().__init__()
+        from torchtangents import stax
+        self.setup_stax_module(stax.Tanh(), register_params=False)
+    def forward(self, x, **kwargs):
+        if isinstance(x, Kernel): return self.inf_kernel(x, **kwargs)
+        return super().forward(x)
 
 class Sign(nn.Module, StaxModuleMixin):
     def __init__(self):

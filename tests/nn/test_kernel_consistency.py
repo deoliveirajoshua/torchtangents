@@ -38,10 +38,10 @@ def test_tt_kernel_mlp_consistency():
         tt.stax.Linear(4, W_std=1.0, b_std=1.0),
     )
 
-    # 4. Lifted model
-    lifted_mlp = tt.lift(pt_mlp)
+    # 4. Lifted model (unit NTK parameterization to compare directly against unit stax/tt.nn)
+    lifted_mlp = tt.lift(pt_mlp, preserve_weight_std=False, parameterization="ntk")
 
-    k_direct = tt.kernel(pt_mlp, x1, x2, get=("nngp", "ntk"))
+    k_direct = tt.kernel(pt_mlp, x1, x2, get=("nngp", "ntk"), preserve_weight_std=False, parameterization="ntk")
     k_lifted = tt.kernel(lifted_mlp, x1, x2, get=("nngp", "ntk"))
     k_tt_nn = tt.kernel(tt_mlp, x1, x2, get=("nngp", "ntk"))
     k_stax = tt.kernel(stax_mlp, x1, x2, get=("nngp", "ntk"))
@@ -49,6 +49,13 @@ def test_tt_kernel_mlp_consistency():
     for other in (k_lifted, k_tt_nn, k_stax):
         assert torch.allclose(k_direct.nngp, other.nngp, atol=1e-6)
         assert torch.allclose(k_direct.ntk, other.ntk, atol=1e-6)
+
+    # Also verify default empirical weight-scale + standard parameterization consistency between direct and lifted
+    lifted_emp = tt.lift(pt_mlp)
+    k_direct_emp = tt.kernel(pt_mlp, x1, x2, get=("nngp", "ntk"))
+    k_lifted_emp = tt.kernel(lifted_emp, x1, x2, get=("nngp", "ntk"))
+    assert torch.allclose(k_direct_emp.nngp, k_lifted_emp.nngp, atol=1e-6)
+    assert torch.allclose(k_direct_emp.ntk, k_lifted_emp.ntk, atol=1e-6)
 
 
 def test_tt_kernel_cnn_and_residual_consistency():
@@ -73,7 +80,7 @@ def test_tt_kernel_cnn_and_residual_consistency():
             return self.fc(h)
 
     pt_cnn = ResidualCNN()
-    lifted_cnn = tt.lift(pt_cnn)
+    lifted_cnn = tt.lift(pt_cnn, preserve_weight_std=False, parameterization="ntk")
 
     stax_cnn = tt.stax.Sequential(
         tt.stax.Conv(8, (3, 3), padding="SAME", W_std=1.0, b_std=1.0),
@@ -89,7 +96,7 @@ def test_tt_kernel_cnn_and_residual_consistency():
         tt.stax.Linear(2, W_std=1.0, b_std=1.0),
     )
 
-    k_direct = tt.kernel(pt_cnn, x1, x2, get=("nngp", "ntk"))
+    k_direct = tt.kernel(pt_cnn, x1, x2, get=("nngp", "ntk"), preserve_weight_std=False, parameterization="ntk")
     k_lifted = tt.kernel(lifted_cnn, x1, x2, get=("nngp", "ntk"))
     k_stax = tt.kernel(stax_cnn, x1, x2, get=("nngp", "ntk"))
 

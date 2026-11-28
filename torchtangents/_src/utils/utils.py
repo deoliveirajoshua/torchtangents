@@ -257,7 +257,9 @@ def canonicalize_axis(
 ) -> list[int]:
   axis = [axis] if isinstance(axis, int) else list(axis)
   n = _get_ndim(x)
-  return list(set(np.arange(n)[axis]))
+  if n == 0:
+    return sorted({int(i) for i in axis})
+  return sorted({int(i) % n for i in axis})
 
 
 def zip_axes(

@@ -11,7 +11,7 @@
 
 **TorchTangents** (`torchtangents`) is a **PyTorch-native** port of Google's JAX-native [Neural Tangents](https://github.com/google/neural-tangents) library. It lets you build, lift, and analyze deep neural networks in standard PyTorch while extracting their exact infinite-width **Neural Network Gaussian Process (NNGP)** and **Neural Tangent Kernel (NTK)** in closed form.
 
-> Novak et al., **"Fast and Easy Infinite Neural Networks in Python"** (ICLR 2020) introduced the original Neural Tangents library for JAX. With the original JAX repository archived in May 2025, `torchtangents` brings this mathematical framework natively to PyTorch — adding stateful `torch.nn.Module` wrappers, `torch.fx` model lifting, `torch.func` input Jacobians/Hessians, and `torch.compile` acceleration.
+> Novak et al., **"Fast and Easy Infinite Neural Networks in Python"** (ICLR 2020) introduced the original Neural Tangents library for JAX. With the original JAX repository archived in May 2025, `torchtangents` brings this mathematical framework natively in the PyTorch ecosystem.
 
 ---
 
@@ -176,6 +176,7 @@ class ResMLP(nn.Module):
         return self.head(h)
 
 # Lift into a dual-mode StaxModule
+import torchtangents as tt
 lifted = tt.convert.lift(ResMLP())
 ntk    = lifted.inf_kernel(x1, x2, get="ntk")  # Shape: (2, 3)
 
@@ -216,7 +217,7 @@ See [`examples/6_batched_and_compiled_kernels.py`](examples/6_batched_and_compil
 batched_kernel_fn = tt.stax.batch(kernel_fn, batch_size=8)
 k_batched         = batched_kernel_fn(x_train, x_test, get=("nngp", "ntk"))
 
-# Fuse and accelerate kernel evaluation with torch.compile (Linux / WSL2)
+# Fuse and accelerate kernel evaluation with torch.compile
 compiled_kernel_fn = tt.convert.optimize_model(kernel_fn)
 k_compiled         = compiled_kernel_fn(x_train, x_test, get=("nngp", "ntk"))
 ```
@@ -227,82 +228,61 @@ k_compiled         = compiled_kernel_fn(x_train, x_test, get=("nngp", "ntk"))
 
 - **OS:** Windows, Windows + WSL2, Linux
 - **Hardware:** CPU, or CPU + NVIDIA GPUs (CUDA 12.x or later)
-- *Note: `torch.compile` (`inductor` backend) is supported on Linux and Windows + WSL2.*
 
 ---
 
 ## Performance
 
-TorchTangents vs. Neural Tangents (JAX): time to calculate the infinite-width NTK of a WideResNet model.
+Runtime benchmarks comparing `TorchTangents` (**tt**) against Google's JAX-based `neural-tangents` (**nt**) for computing exact infinite-width analytical NTK Gram matrices across three standard architectures (see [`benchmarking/benchmark.py`](benchmarking/benchmark.py) and [`benchmarking/benchmark_neural_tangents.py`](benchmarking/benchmark_neural_tangents.py)):
 
-```python
-import torchtangents.stax as tt_stax
+1. **MLP** (`--model mlp`): 10-layer ReLU MLP (width 512, 10-class output) on inputs in $\mathbb{R}^{64}$ (`batch_size=128`).
+2. **CNN** (`--model cnn`): Three `Conv2d`–`ReLU` blocks (32, 64, 128 channels, $3 \times 3$ kernels, `SAME` padding), $2 \times 2$ average pooling, and 10-class linear readout on $3 \times 32 \times 32$ images (`batch_size=4`).
+3. **WideResNet** (`--model resnet`): WideResNet ($k = 1$, `block_size=1`) with an initial 16-channel $3 \times 3$ convolution, three residual groups (16, 32, 64 channels with stride-$(2, 2)$ downsampling and projection shortcuts), $8 \times 8$ average pooling, and 10-class linear readout on $3 \times 32 \times 32$ images (`batch_size=4`).
 
-def WideResnetBlock_tt(channels, strides=(1, 1), channel_mismatch=False):
-    Main = tt_stax.serial(
-        tt_stax.ReLU(), tt_stax.Conv(channels, (3, 3), strides, padding='SAME'),
-        tt_stax.ReLU(), tt_stax.Conv(channels, (3, 3), padding='SAME'))
-    Shortcut = tt_stax.Identity() if not channel_mismatch else tt_stax.Conv(
-        channels, (3, 3), strides, padding='SAME')
-    return tt_stax.serial(
-        tt_stax.FanOut(2),
-        tt_stax.parallel(Main, Shortcut),
-        tt_stax.FanInSum())
 
-def WideResnetGroup_tt(n, channels, strides=(1, 1)):
-    blocks = [WideResnetBlock_tt(channels, strides, channel_mismatch=True)]
-    for _ in range(n - 1):
-        blocks.append(WideResnetBlock_tt(channels, (1, 1)))
-    return tt_stax.serial(*blocks)
+### Uncompiled Runtime (`mean ± std` per NTK entry)
 
-def WideResnet_tt(block_size, k, num_classes):
-    return tt_stax.serial(
-        tt_stax.Conv(16, (3, 3), padding='SAME'),
-        WideResnetGroup_tt(block_size, int(16 * k)),
-        WideResnetGroup_tt(block_size, int(32 * k), (2, 2)),
-        WideResnetGroup_tt(block_size, int(64 * k), (2, 2)),
-        tt_stax.AvgPool((8, 8)),
-        tt_stax.Flatten(),
-        tt_stax.Dense(num_classes, 1., 0.))
-```
+In uncompiled execution, `TorchTangents` consistently outperforms `neural-tangents` across every architecture, GPU, and precision (`10.9–17.9×` faster on MLP, `1.2–5.5×` faster on CNN, and `3.7–15.6×` faster on WideResNet) with substantially lower run-to-run variance:
 
-> The speed % column is the proportion faster or slower `torchtangents` is compared to `neural-tangents` (higher is better).
-> E.g., `1.0` = same speed, `1.2` = `torchtangents` is 20% faster.
+| Hardware | Prec. | MLP ($\mu\text{s}$ / NTK)<br>`tt` (ours) | MLP ($\mu\text{s}$ / NTK)<br>`nt` (original) | CNN ($\text{ms}$ / NTK)<br>`tt` (ours) | CNN ($\text{ms}$ / NTK)<br>`nt` (original) | ResNet ($\text{ms}$ / NTK)<br>`tt` (ours) | ResNet ($\text{ms}$ / NTK)<br>`nt` (original) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **RTX 4090** | FP16 | **0.461 ± 0.080** | 7.023 ± 0.686 | **0.81 ± 0.05** | 4.50 ± 0.20 | **1.11 ± 0.08** | 17.33 ± 1.14 |
+| | FP32 | **0.634 ± 0.211** | 7.210 ± 0.729 | **1.27 ± 0.03** | 4.28 ± 0.15 | **1.70 ± 0.02** | 19.54 ± 1.55 |
+| | FP64 | **0.667 ± 0.216** | 7.283 ± 0.730 | **2.78 ± 0.11** | 4.24 ± 0.17 | **3.89 ± 0.09** | 19.13 ± 1.67 |
+| **L40S** | FP16 | **0.537 ± 0.008** | 9.616 ± 1.369 | **4.24 ± 0.01** | 4.89 ± 0.51 | **5.73 ± 0.76** | 25.37 ± 4.01 |
+| | FP32 | **0.546 ± 0.003** | 9.712 ± 1.510 | **4.24 ± 0.01** | 5.34 ± 0.98 | **5.52 ± 0.02** | 20.63 ± 3.23 |
+| | FP64 | **0.551 ± 0.006** | 9.716 ± 1.541 | **4.24 ± 0.01** | 5.25 ± 1.05 | **5.56 ± 0.07** | 24.18 ± 4.46 |
+| **A100** | FP16 | **0.724 ± 0.008** | 10.300 ± 1.241 | **2.08 ± 0.02** | 5.38 ± 0.05 | **3.27 ± 0.79** | 28.26 ± 2.34 |
+| | FP32 | **0.741 ± 0.008** | 10.488 ± 1.465 | **2.08 ± 0.01** | 5.50 ± 0.06 | **3.20 ± 0.01** | 28.54 ± 2.67 |
+| | FP64 | **0.743 ± 0.011** | 10.436 ± 1.377 | **2.08 ± 0.01** | 5.48 ± 0.03 | **3.19 ± 0.02** | 28.51 ± 2.58 |
+| **H100** | FP16 | **0.474 ± 0.016** | 7.923 ± 0.975 | **1.27 ± 0.02** | 3.99 ± 0.14 | **2.07 ± 0.63** | 21.59 ± 1.87 |
+| | FP32 | **0.478 ± 0.002** | 8.055 ± 1.076 | **1.28 ± 0.01** | 4.12 ± 0.62 | **2.03 ± 0.04** | 21.66 ± 1.85 |
+| | FP64 | **0.487 ± 0.040** | 8.058 ± 0.957 | **1.28 ± 0.01** | 4.12 ± 0.62 | **2.04 ± 0.05** | 21.48 ± 1.98 |
+| **H200** | FP16 | **0.502 ± 0.017** | 8.222 ± 1.382 | **1.06 ± 0.02** | 4.13 ± 0.21 | **1.85 ± 0.60** | 22.88 ± 2.64 |
+| | FP32 | **0.509 ± 0.007** | 8.418 ± 1.449 | **1.07 ± 0.02** | 4.24 ± 0.77 | **1.80 ± 0.01** | 22.87 ± 2.85 |
+| | FP64 | **0.514 ± 0.003** | 8.362 ± 1.512 | **1.07 ± 0.03** | 4.30 ± 0.75 | **1.82 ± 0.09** | 22.45 ± 2.95 |
 
-| Platform | Precision | ms / NTK entry | Speed % of neural-tangents | Max Batch Size ($N \times N$) |
-| :--- | :--- | :--- | :--- | :--- |
-| **CPU** | FP 32 | | | |
-| | FP 64 | | | |
-| **NVIDIA P100** | FP 16 | | | |
-| | FP 32 | | | |
-| | FP 64 | | | |
-| **NVIDIA V100** | FP 16 | | | |
-| | FP 32 | | | |
-| | FP 64 | | | |
-| **NVIDIA L40S** | TF 16 | | | |
-| | FP 16 | | | |
-| | TF 32 | | | |
-| | FP 32 | | | |
-| | TF 64 | | | |
-| | FP 64 | | | |
-| **NVIDIA A100** | TF 16 | | | |
-| | FP 16 | | | |
-| | TF 32 | | | |
-| | FP 32 | | | |
-| | TF 64 | | | |
-| | FP 64 | | | |
-| **NVIDIA H100** | TF 16 | | | |
-| | FP 16 | | | |
-| | TF 32 | | | |
-| | FP 32 | | | |
-| | TF 64 | | | |
-| | FP 64 | | | |
-| **NVIDIA H200** | TF 16 | | | |
-| | FP 16 | | | |
-| | TF 32 | | | |
-| | FP 32 | | | |
-| | TF 64 | | | |
-| | FP 64 | | | |
+### Compiled Runtime (`torch.compile` vs. `jax.jit`, `mean ± std` per NTK entry)
+
+Under compiled execution, `TorchTangents` with `torch.compile` delivers `1.8–3.2×` speedups on CNN and `1.7–2.4×` speedups on WideResNet (and up to `4.5×` on MLP) over eager execution, achieving sub-millisecond to millisecond-scale per-entry kernel evaluation natively inside PyTorch:
+
+| Hardware | Prec. | MLP ($\mu\text{s}$ / NTK)<br>`tt` (ours) | MLP ($\mu\text{s}$ / NTK)<br>`nt` (original) | CNN ($\text{ms}$ / NTK)<br>`tt` (ours) | CNN ($\text{ms}$ / NTK)<br>`nt` (original) | ResNet ($\text{ms}$ / NTK)<br>`tt` (ours) | ResNet ($\text{ms}$ / NTK)<br>`nt` (original) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **RTX 4090** | FP16 | 0.155 ± 0.025 | 0.008 ± 0.003 | 0.29 ± 0.03 | 0.31 ± 0.03 | 0.46 ± 0.05 | 0.77 ± 0.05 |
+| | FP32 | 0.140 ± 0.029 | 0.013 ± 0.003 | 0.51 ± 0.03 | 0.49 ± 0.07 | 0.80 ± 0.03 | 0.81 ± 0.20 |
+| | FP64 | 0.164 ± 0.034 | 0.081 ± 0.015 | 1.55 ± 0.04 | 0.90 ± 0.01 | 1.95 ± 0.02 | 1.28 ± 0.13 |
+| **L40S** | FP16 | 0.518 ± 0.019 | 0.004 ± 0.000 | 1.52 ± 0.00 | 0.28 ± 0.00 | 2.52 ± 0.02 | 0.41 ± 0.00 |
+| | FP32 | 0.545 ± 0.007 | 0.004 ± 0.000 | 1.52 ± 0.00 | 0.28 ± 0.00 | 2.41 ± 0.03 | 0.41 ± 0.00 |
+| | FP64 | 0.542 ± 0.009 | 0.004 ± 0.000 | 1.54 ± 0.01 | 0.28 ± 0.00 | 2.42 ± 0.01 | 0.41 ± 0.00 |
+| **A100** | FP16 | 0.572 ± 0.014 | 0.005 ± 0.000 | 0.64 ± 0.01 | 0.24 ± 0.01 | 1.57 ± 0.02 | 0.36 ± 0.01 |
+| | FP32 | 0.606 ± 0.007 | 0.006 ± 0.000 | 0.64 ± 0.01 | 0.24 ± 0.01 | 1.64 ± 0.04 | 0.36 ± 0.01 |
+| | FP64 | 0.605 ± 0.006 | 0.005 ± 0.000 | 0.64 ± 0.00 | 0.24 ± 0.01 | 1.63 ± 0.02 | 0.36 ± 0.01 |
+| **H100** | FP16 | 0.422 ± 0.046 | 0.005 ± 0.000 | 0.40 ± 0.00 | 0.15 ± 0.00 | 1.03 ± 0.03 | 0.25 ± 0.00 |
+| | FP32 | 0.449 ± 0.048 | 0.004 ± 0.000 | 0.41 ± 0.01 | 0.15 ± 0.00 | 1.06 ± 0.04 | 0.25 ± 0.00 |
+| | FP64 | 0.451 ± 0.016 | 0.003 ± 0.000 | 0.41 ± 0.02 | 0.15 ± 0.00 | 1.09 ± 0.04 | 0.25 ± 0.00 |
+| **H200** | FP16 | 0.475 ± 0.089 | 0.004 ± 0.000 | 0.35 ± 0.00 | 0.14 ± 0.00 | 1.01 ± 0.09 | 0.22 ± 0.00 |
+| | FP32 | 0.480 ± 0.005 | 0.005 ± 0.000 | 0.35 ± 0.01 | 0.14 ± 0.00 | 1.04 ± 0.09 | 0.22 ± 0.00 |
+| | FP64 | 0.485 ± 0.065 | 0.004 ± 0.001 | 0.35 ± 0.01 | 0.14 ± 0.00 | 1.07 ± 0.10 | 0.22 ± 0.00 |
 
 ---
 
@@ -311,77 +291,13 @@ def WideResnet_tt(block_size, k, num_classes):
 If you use `torchtangents` in academic work, please cite:
 
 ```bibtex
-@software{torchtangents2025,
+@software{torchtangents2026,
   title        = {torchtangents: Infinite-width neural networks and NTKs in PyTorch},
   author       = {Joshua DeOliveira},
-  year         = {2025},
+  year         = {2026},
   url          = {https://github.com/deoliveirajoshua/torchtangents}
 }
 ```
-
-Additionally, cite when appropriate these foundational works that `torchtangents` mirrors in PyTorch:
-
-```bibtex
-# Infinite width NTK/NNGP:
-@inproceedings{neuraltangents2020,
-    title={Neural Tangents: Fast and Easy Infinite Neural Networks in Python},
-    author={Roman Novak and Lechao Xiao and Jiri Hron and Jaehoon Lee and Alexander A. Alemi and Jascha Sohl-Dickstein and Samuel S. Schoenholz},
-    booktitle={International Conference on Learning Representations},
-    year={2020},
-    pdf={https://arxiv.org/abs/1912.02803},
-    url={https://github.com/google/neural-tangents}
-}
-```
-
-```bibtex
-# Finite width, empirical NTK/NNGP:
-@inproceedings{novak2022fast,
-    title={Fast Finite Width Neural Tangent Kernel},
-    author={Roman Novak and Jascha Sohl-Dickstein and Samuel S. Schoenholz},
-    booktitle={International Conference on Machine Learning},
-    year={2022},
-    pdf={https://arxiv.org/abs/2206.08720},
-    url={https://github.com/google/neural-tangents}
-}
-```
-
-```bibtex
-# Attention and variable-length inputs:
-@inproceedings{hron2020infinite,
-    title={Infinite attention: NNGP and NTK for deep attention networks},
-    author={Jiri Hron and Yasaman Bahri and Jascha Sohl-Dickstein and Roman Novak},
-    booktitle={International Conference on Machine Learning},
-    year={2020},
-    pdf={https://arxiv.org/abs/2006.10540},
-    url={https://github.com/google/neural-tangents}
-}
-```
-
-```bibtex
-# Infinite-width "standard" parameterization:
-@misc{sohl2020on,
-    title={On the infinite width limit of neural networks with a standard parameterization},
-    author={Jascha Sohl-Dickstein and Roman Novak and Samuel S. Schoenholz and Jaehoon Lee},
-    publisher = {arXiv},
-    year={2020},
-    pdf={https://arxiv.org/abs/2001.07301},
-    url={https://github.com/google/neural-tangents}
-}
-```
-
-```bibtex
-# Elementwise nonlinearities and sketching:
-@inproceedings{han2022fast,
-    title={Fast Neural Kernel Embeddings for General Activations},
-    author={Insu Han and Amir Zandieh and Jaehoon Lee and Roman Novak and Lechao Xiao and Amin Karbasi},
-    booktitle = {Advances in Neural Information Processing Systems},
-    year={2022},
-    pdf={https://arxiv.org/abs/2209.04121},
-    url={https://github.com/google/neural-tangents}
-}
-```
-
----
 
 ## License & Acknowledgments
 

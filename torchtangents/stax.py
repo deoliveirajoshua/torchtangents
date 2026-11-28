@@ -29,7 +29,9 @@ from ._src.stax.elementwise import (
     ReLU,
     Sigmoid_like,
     Sign,
+    SiLU,
     Sin,
+    Tanh,
 )
 
 # Linear layers.
@@ -38,6 +40,7 @@ from ._src.stax.linear import (
     Conv,
     ConvLocal, 
     ConvTranspose, 
+    Embedding,
     Linear,
     Dense,
     Identity,
@@ -48,6 +51,7 @@ from ._src.stax.linear import (
     GlobalSelfAttention,
     ImageResize,
     LayerNorm,
+    RMSNorm,
 )
 
 # Pooling Layers (Separated in torchtangents)

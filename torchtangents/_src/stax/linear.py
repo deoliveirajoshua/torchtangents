@@ -185,12 +185,15 @@ def Linear(
     channel_axis: int = 1, # in pytorch conv, channel is the second dimension, in neural-tangents, it's the last dimension
     parameterization: str = 'ntk',
     s: tuple[int, int] = (1, 1),
+    has_trainable_weight: bool = True,
+    has_trainable_bias: Optional[bool] = None,
 ) -> InternalLayerMasked:
   """
   A fully connected (Dense) layer.
   Renamed to Linear to be consistent with PyTorch naming.
   """
   parameterization = parameterization.lower()
+  _has_trainable_bias = (b_std is not None) if has_trainable_bias is None else bool(has_trainable_bias)
 
   def _init_fn(rng, input_shape, out_dim):
     _channel_axis = channel_axis % len(input_shape)
@@ -204,7 +207,7 @@ def Linear(
       b = None
     else:
       b_shape = [1] * len(input_shape)
-      b_shape[channel_axis] = out_dim
+      b_shape[_channel_axis] = out_dim
       b = torch.randn(b_shape, generator=rng)
 
     return output_shape, (W, b)
@@ -214,7 +217,8 @@ def Linear(
 
   def standard_init_fn(rng, input_shape):
     output_shape, (W, b) = _init_fn(rng, input_shape, out_dim * s[1])
-    W = W * (W_std / (input_shape[channel_axis] / s[0])**0.5)
+    if W is not None:
+      W = W * (W_std / (input_shape[channel_axis] / s[0])**0.5)
     b = None if b is None else b * b_std
     return output_shape, (W, b)
 
@@ -256,16 +260,25 @@ def Linear(
 
     if parameterization == 'ntk':
       cov1 = fc(cov1)
+      nngp_in = nngp
       nngp = fc(nngp)
       cov2 = cov1 if (cov2 is cov1 or cov2 is None) else fc(cov2)
       if ntk is not None:
-        ntk = (nngp + ntk) if W_std == 1.0 else (nngp + W_std**2 * ntk)
+        ntk_out = ntk if W_std == 1.0 else (W_std**2 * ntk)
+        if has_trainable_weight:
+          ntk_out = ntk_out + (W_std**2) * nngp_in
+        if _has_trainable_bias and b_std is not None:
+          ntk_out = ntk_out + (b_std**2)
+        ntk = ntk_out
     elif parameterization == 'standard':
       input_width = k.shape1[channel_axis] / s[0]
       if ntk is not None:
-        ntk = input_width * nngp + W_std**2 * ntk
-        if b_std is not None:
-          ntk = ntk + 1.
+        ntk_out = (W_std**2) * ntk
+        if has_trainable_weight:
+          ntk_out = ntk_out + input_width * nngp
+        if _has_trainable_bias:
+          ntk_out = ntk_out + 1.0
+        ntk = ntk_out
       cov1 = fc(cov1)
       nngp = fc(nngp)
       cov2 = cov1 if (cov2 is cov1 or cov2 is None) else fc(cov2)
@@ -284,6 +297,219 @@ def Linear(
 
 
 Dense = Linear
+
+
+def _embedding_kernel_from_tokens(
+    x1: torch.Tensor,
+    x2: Optional[torch.Tensor],
+    out_dim: int,
+    W_std: float = 1.0,
+    parameterization: str = 'ntk',
+    padding_idx: Optional[int] = None,
+    diagonal_batch: bool = True,
+    diagonal_spatial: bool = False,
+    batch_axis: int = 0,
+    channel_axis: int = -1,
+    compute_ntk: bool = True,
+    dtype: Optional[torch.dtype] = None,
+    has_trainable_weight: bool = True,
+) -> Kernel:
+  """Constructs the exact infinite-width Kernel for discrete token Embedding lookups."""
+  parameterization = parameterization.lower()
+  target_dtype = dtype if dtype is not None else torch.get_default_dtype()
+
+  if x1.ndim == 1:
+    x1 = x1.unsqueeze(0)
+    if x2 is not None and x2.ndim == 1:
+      x2 = x2.unsqueeze(0)
+
+  batch_axis_in = batch_axis % x1.ndim
+  out_ndim = x1.ndim + 1
+  channel_axis_out = channel_axis % out_ndim
+  batch_axis_out = batch_axis_in + (1 if batch_axis_in >= channel_axis_out else 0)
+
+  def _make_out_shape(in_shape: tuple[int, ...]) -> tuple[int, ...]:
+    lst = list(in_shape)
+    lst.insert(channel_axis_out, out_dim)
+    return tuple(lst)
+
+  def _move_batch_first(t: torch.Tensor) -> torch.Tensor:
+    return torch.movedim(t, batch_axis_in, 0) if batch_axis_in != 0 else t
+
+  t1 = _move_batch_first(x1)
+  if x2 is None:
+    x1_is_x2 = True
+    t2 = t1
+  elif x1 is x2 or (x1.shape == x2.shape and bool(torch.all(x1 == x2))):
+    x1_is_x2 = True
+    t2 = t1
+  else:
+    x1_is_x2 = False
+    t2 = _move_batch_first(x2)
+
+  def _indicator_pair(a: torch.Tensor, b: torch.Tensor, diag_b: bool, diag_s: bool) -> torch.Tensor:
+    # a: (B1, *S1), b: (B2, *S2)
+    spatial_ndim = a.ndim - 1
+    if diag_b and diag_s:
+      eq = (a == b)
+      if padding_idx is not None:
+        eq = eq & (a != padding_idx)
+      return eq.to(target_dtype)
+    elif diag_b and not diag_s:
+      # Output: (B, *zipped(S, S))
+      lhs = a.reshape(a.shape + (1,) * spatial_ndim)
+      rhs = a.reshape((a.shape[0],) + (1,) * spatial_ndim + a.shape[1:])
+      eq = (lhs == rhs)
+      if padding_idx is not None:
+        eq = eq & (lhs != padding_idx) & (rhs != padding_idx)
+      return utils.zip_axes(eq.to(target_dtype), 1)
+    elif not diag_b and diag_s:
+      # Output: (B1, B2, *S)
+      lhs = a.unsqueeze(1)
+      rhs = b.unsqueeze(0)
+      eq = (lhs == rhs)
+      if padding_idx is not None:
+        eq = eq & (lhs != padding_idx) & (rhs != padding_idx)
+      return eq.to(target_dtype)
+    else:
+      # Full batch, full spatial: (B1, B2, *zipped(S1, S2))
+      s1_ndim = a.ndim - 1
+      s2_ndim = b.ndim - 1
+      lhs = a.reshape((a.shape[0], 1) + a.shape[1:] + (1,) * s2_ndim)
+      rhs = b.reshape((1, b.shape[0]) + (1,) * s1_ndim + b.shape[1:])
+      eq = (lhs == rhs)
+      if padding_idx is not None:
+        eq = eq & (lhs != padding_idx) & (rhs != padding_idx)
+      return utils.zip_axes(eq.to(target_dtype), 2)
+
+  ind11 = _indicator_pair(t1, t1, diagonal_batch, diagonal_spatial)
+  ind12 = ind11 if (x1_is_x2 and not diagonal_batch) else _indicator_pair(t1, t2, False, diagonal_spatial)
+  ind22 = None if x2 is None else (ind11 if x1_is_x2 else _indicator_pair(t2, t2, diagonal_batch, diagonal_spatial))
+
+  scale_sq = W_std ** 2
+  cov1 = ind11 * scale_sq
+  nngp = ind12 * scale_sq
+  cov2 = None if ind22 is None else (cov1 if x1_is_x2 else ind22 * scale_sq)
+
+  if not compute_ntk:
+    ntk = None
+  elif not has_trainable_weight:
+    ntk = torch.zeros_like(nngp)
+  elif parameterization == 'ntk':
+    ntk = nngp.clone()
+  elif parameterization == 'standard':
+    ntk = ind12.clone()
+  else:
+    raise ValueError(f'Parameterization not supported: {parameterization}')
+
+  shape1 = _make_out_shape(tuple(x1.shape))
+  shape2 = shape1 if x2 is None else _make_out_shape(tuple(x2.shape))
+
+  return Kernel(
+      cov1=cov1,
+      cov2=cov2,
+      nngp=nngp,
+      ntk=ntk,
+      x1_is_x2=x1_is_x2,
+      is_gaussian=True,
+      is_reversed=False,
+      is_input=False,
+      diagonal_batch=diagonal_batch,
+      diagonal_spatial=diagonal_spatial,
+      shape1=shape1,
+      shape2=shape2,
+      batch_axis=batch_axis_out,
+      channel_axis=channel_axis_out,
+      mask1=None,
+      mask2=None,
+  )
+
+
+def Embedding(
+    vocab_size: int,
+    out_dim: int,
+    W_std: float = 1.0,
+    parameterization: str = 'ntk',
+    padding_idx: Optional[int] = None,
+    batch_axis: int = 0,
+    channel_axis: int = -1,
+    has_trainable_weight: bool = True,
+) -> req.StaxKernelModule:
+  """Infinite-width discrete token Embedding layer.
+
+  Maps integer token indices `idx` of shape `(B, *spatial)` to shape
+  `(B, *spatial, out_dim)` (when `channel_axis=-1`) with indicator covariance
+  `W_std**2 * I[idx_1 == idx_2]`.
+  """
+  parameterization = parameterization.lower()
+
+  def init_fn(rng, input_shape):
+    out_ndim = len(input_shape) + 1
+    c_ax = channel_axis % out_ndim
+    lst = list(input_shape)
+    lst.insert(c_ax, out_dim)
+    output_shape = tuple(lst)
+    if rng is None:
+      return output_shape, (None,)
+    W = torch.randn(vocab_size, out_dim, generator=rng)
+    if parameterization == 'standard':
+      W = W * W_std
+    if padding_idx is not None:
+      W[padding_idx] = 0.0
+    return output_shape, (W,)
+
+  def apply_fn(params, inputs, **kwargs):
+    (W,) = params
+    emb = torch.nn.functional.embedding(inputs.long(), W, padding_idx=padding_idx)
+    if parameterization == 'ntk':
+      emb = emb * W_std
+    c_ax = channel_axis % emb.ndim
+    if c_ax != emb.ndim - 1:
+      emb = torch.movedim(emb, -1, c_ax)
+    return emb
+
+  @utils.get_namedtuple('AnalyticKernel')
+  def kernel_fn_any(
+      x1_or_kernel,
+      x2=None,
+      get=None,
+      *,
+      diagonal_batch: Optional[bool] = None,
+      diagonal_spatial: Optional[bool] = None,
+      dtype: Optional[torch.dtype] = None,
+      **kwargs,
+  ):
+    if isinstance(x1_or_kernel, Kernel):
+      raise TypeError('`stax.Embedding` expects discrete integer token Tensor inputs, not an existing `Kernel`.')
+    diag_b = True if diagonal_batch is None else bool(diagonal_batch)
+    diag_s = False if diagonal_spatial is None else bool(diagonal_spatial)
+    compute_ntk = (get is None) or ('ntk' in get)
+    return _embedding_kernel_from_tokens(
+        x1_or_kernel,
+        x2,
+        out_dim=out_dim,
+        W_std=W_std,
+        parameterization=parameterization,
+        padding_idx=padding_idx,
+        diagonal_batch=diag_b,
+        diagonal_spatial=diag_s,
+        batch_axis=batch_axis,
+        channel_axis=channel_axis,
+        compute_ntk=compute_ntk,
+        dtype=dtype,
+        has_trainable_weight=has_trainable_weight,
+    )
+
+  kernel_fn_any._init_fn = init_fn
+  kernel_fn_any._apply_fn = apply_fn
+  kernel_fn_any.__name__ = 'Embedding'
+  req._set_req(kernel_fn_any, {
+      'batch_axis': batch_axis,
+      'channel_axis': channel_axis,
+      'diagonal_batch': True,
+      'diagonal_spatial': Diagonal(input=Bool.MAYBE, output=Bool.MAYBE),
+  })
+  return req.StaxKernelModule(kernel_fn_any, 'Embedding')
 
 
 def _diag_mul_full_spatial(
@@ -406,8 +632,10 @@ def Conv(
     channel_axis: int = 1, # in pytorch conv, channel is the second dimension, in neural-tangents, it's the last dimension
     parameterization: str = 'ntk',
     s: tuple[int, int] = (1, 1),
+    has_trainable_weight: bool = True,
+    has_trainable_bias: Optional[bool] = None,
 ) -> InternalLayerMasked:
-    return _Conv(out_chan, filter_shape, strides, padding, W_std, b_std, batch_axis, channel_axis, parameterization, s, transpose=False, shared_weights=True)
+    return _Conv(out_chan, filter_shape, strides, padding, W_std, b_std, batch_axis, channel_axis, parameterization, s, transpose=False, shared_weights=True, has_trainable_weight=has_trainable_weight, has_trainable_bias=has_trainable_bias)
 
 @layer
 @supports_masking(remask_kernel=True)
@@ -422,8 +650,10 @@ def ConvTranspose(
     channel_axis: int = 1, # in pytorch conv, channel is the second dimension, in neural-tangents, it's the last dimension
     parameterization: str = 'ntk',
     s: tuple[int, int] = (1, 1),
+    has_trainable_weight: bool = True,
+    has_trainable_bias: Optional[bool] = None,
 ) -> InternalLayerMasked:
-    return _Conv(out_chan, filter_shape, strides, padding, W_std, b_std, batch_axis, channel_axis, parameterization, s, transpose=True, shared_weights=True)
+    return _Conv(out_chan, filter_shape, strides, padding, W_std, b_std, batch_axis, channel_axis, parameterization, s, transpose=True, shared_weights=True, has_trainable_weight=has_trainable_weight, has_trainable_bias=has_trainable_bias)
 
 @layer
 @supports_masking(remask_kernel=True)
@@ -438,8 +668,10 @@ def ConvLocal(
     channel_axis: int = 1, # in pytorch conv, channel is the second dimension, in neural-tangents, it's the last dimension
     parameterization: str = 'ntk',
     s: tuple[int, int] = (1, 1),
+    has_trainable_weight: bool = True,
+    has_trainable_bias: Optional[bool] = None,
 ) -> InternalLayerMasked:
-    return _Conv(out_chan, filter_shape, strides, padding, W_std, b_std, batch_axis, channel_axis, parameterization, s, transpose=False, shared_weights=False)
+    return _Conv(out_chan, filter_shape, strides, padding, W_std, b_std, batch_axis, channel_axis, parameterization, s, transpose=False, shared_weights=False, has_trainable_weight=has_trainable_weight, has_trainable_bias=has_trainable_bias)
 
 
 # Note: visualization reference for conv operations: https://github.com/vdumoulin/conv_arithmetic/blob/master/README.md
@@ -456,8 +688,11 @@ def _Conv(
     s: tuple[int, int] = (1, 1),
     transpose: bool = False,
     shared_weights: bool = True,
+    has_trainable_weight: bool = True,
+    has_trainable_bias: Optional[bool] = None,
 ) -> InternalLayerMasked:
   parameterization = parameterization.lower()
+  _has_trainable_bias = (b_std is not None) if has_trainable_bias is None else bool(has_trainable_bias)
   
   if strides is None:
     strides = (1,) * len(filter_shape)
@@ -756,16 +991,25 @@ def _Conv(
       cov2 = cov1 if (cov2 is cov1 or k.x1_is_x2) else conv(cov2, 1 if k.diagonal_batch else 2)
     
     if parameterization == 'ntk':
-      nngp = conv(nngp, 2)
+      nngp_unscaled = conv_unscaled(nngp, 2)
+      nngp = affine(nngp_unscaled, W_std**2, b_std_sq, 2)
       if ntk is not None:
-        ntk = (conv_unscaled(ntk, 2) + nngp) if W_std == 1.0 else (W_std**2 * conv_unscaled(ntk, 2) + nngp)
+        ntk_out = conv_unscaled(ntk, 2) if W_std == 1.0 else (W_std**2 * conv_unscaled(ntk, 2))
+        if has_trainable_weight:
+          ntk_out = ntk_out + (W_std**2) * nngp_unscaled
+        if _has_trainable_bias and b_std_sq is not None:
+          ntk_out = affine(ntk_out, 1, b_std_sq, 2)
+        ntk = ntk_out
     elif parameterization == 'standard':
       nngp_unscaled = conv_unscaled(nngp, 2)
       if ntk is not None:
         fan_in = k.shape1[channel_axis] * math.prod(filter_shape)
-        ntk = (fan_in / s[0] * nngp_unscaled + W_std ** 2 * conv_unscaled(ntk, 2))
-        if b_std is not None:
-          ntk = affine(ntk, 1, 1., 2)
+        ntk_out = W_std ** 2 * conv_unscaled(ntk, 2)
+        if has_trainable_weight:
+          ntk_out = ntk_out + (fan_in / s[0]) * nngp_unscaled
+        if _has_trainable_bias:
+          ntk_out = affine(ntk_out, 1, 1., 2)
+        ntk = ntk_out
       nngp = affine(nngp_unscaled, W_std**2, b_std_sq, 2)
 
     return k.replace(cov1=cov1,
@@ -884,6 +1128,349 @@ def _get_all_pos_emb(
   return R11, R12, R22
 
 
+def _psd_sqrt(mat: torch.Tensor) -> torch.Tensor:
+  """Lower-triangular / causal-preserving PSD square-root `L` such that `L @ L.mT ~= clamp_psd(mat)`.
+  Uses jittered Cholesky first (preserving exact prefix causality `L[:k, :k]` independent of rows `>= k`)
+  and falls back to eigendecomposition if needed.
+  """
+  sym = 0.5 * (mat + mat.transpose(-1, -2))
+  orig_dtype = sym.dtype
+  orig_device = sym.device
+  work_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+  # Factorize small/medium sequence matrices on CPU to avoid cuSOLVER handle creation overhead/errors
+  use_cpu = sym.is_cuda and sym.shape[-1] <= 512 and sym.numel() <= 262_144
+  sym_w = sym.to(device='cpu' if use_cpu else orig_device, dtype=work_dtype)
+  diag_entries = torch.clamp(torch.abs(torch.diagonal(sym_w, dim1=-2, dim2=-1)), min=1.0)
+  jitter_vec = (1e-11 if work_dtype == torch.float64 else 1e-6) * diag_entries
+  reg = sym_w + torch.diag_embed(jitter_vec)
+  try:
+    L_chol, info = torch.linalg.cholesky_ex(reg)
+  except RuntimeError:
+    reg = reg.cpu()
+    sym_w = sym_w.cpu()
+    L_chol, info = torch.linalg.cholesky_ex(reg)
+  if bool(torch.all(info == 0)):
+    return L_chol.to(device=orig_device, dtype=orig_dtype)
+  try:
+    vals, vecs = torch.linalg.eigh(sym_w)
+  except RuntimeError:
+    vals, vecs = torch.linalg.eigh(sym_w.cpu())
+  vals_clamped = torch.sqrt(torch.clamp(vals, min=0.0))
+  return (vecs * vals_clamped.unsqueeze(-2)).to(device=orig_device, dtype=orig_dtype)
+
+
+def _build_causal_logit_bias(T_q: int, T_k: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+  mask_bool = torch.triu(
+      torch.ones((T_q, T_k), dtype=torch.bool, device=device),
+      diagonal=1 + (T_k - T_q),
+  )
+  bias = torch.zeros((T_q, T_k), dtype=dtype, device=device)
+  return bias.masked_fill(mask_bool, -float('inf'))
+
+
+def _softmax_jacobian_quad_form(
+    A1: torch.Tensor,
+    A2: torch.Tensor,
+    V: torch.Tensor,
+    K: torch.Tensor,
+) -> torch.Tensor:
+  """Computes `E_m[sum_{s1,s2,u1,u2} J1_{t1,s1,u1} V_{s1,s2} J2_{t2,s2,u2} K_{u1,u2}]`
+  in pure O(T^2) matrix products without 5D/6D intermediates.
+
+  Args:
+    A1: `(M, B1, B2, T1_q, T1_k)` or `(M, B1, 1, T1_q, T1_k)`
+    A2: `(M, B1, B2, T2_q, T2_k)` or `(M, 1, B2, T2_q, T2_k)`
+    V: `(B1, B2, T1_k, T2_k)`
+    K: `(B1, B2, T1_k, T2_k)`
+  Returns:
+    `(B1, B2, T1_q, T2_q)` averaged over `M`.
+  """
+  VK = V * K  # (B1, B2, T1_k, T2_k)
+  A2_T = A2.transpose(-1, -2)  # (M, ., ., T2_k, T2_q)
+  V_exp = V.unsqueeze(0)
+  K_exp = K.unsqueeze(0)
+  VK_exp = VK.unsqueeze(0)
+
+  VA2T = torch.matmul(V_exp, A2_T)  # (M, B1, B2, T1_k, T2_q)
+  KA2T = torch.matmul(K_exp, A2_T)  # (M, B1, B2, T1_k, T2_q)
+  A1V = torch.matmul(A1, V_exp)     # (M, B1, B2, T1_q, T2_k)
+  A1K = torch.matmul(A1, K_exp)     # (M, B1, B2, T1_q, T2_k)
+  A1VA2T = torch.matmul(A1, VA2T)   # (M, B1, B2, T1_q, T2_q)
+  A1KA2T = torch.matmul(A1, KA2T)   # (M, B1, B2, T1_q, T2_q)
+
+  term1 = torch.matmul(torch.matmul(A1, VK_exp), A2_T)
+  term2 = torch.matmul(A1, VA2T * KA2T)
+  term3 = torch.matmul(A1V * A1K, A2_T)
+  term4 = A1VA2T * A1KA2T
+  return torch.mean(term1 - term2 - term3 + term4, dim=0)
+
+
+def _scaled_dot_product_attention_kernel(
+    k_q: Kernel,
+    k_k: Kernel,
+    k_v: Kernel,
+    *,
+    logit_bias1: Optional[torch.Tensor] = None,
+    logit_bias2: Optional[torch.Tensor] = None,
+    is_causal: bool = False,
+    scale_factor_sq: float = 1.0,
+    d_head: int = 64,
+    softmax_mode: str = 'mc',
+    n_mc_samples: int = 256,
+    seed: int = 1729,
+) -> Kernel:
+  """Infinite-width NNGP & NTK propagation for `F.scaled_dot_product_attention`
+  with untied `(Q, K, V)` and `1/sqrt(d_k)` scaling (Hron et al., ICML 2020).
+  """
+  if k_v.diagonal_spatial or k_q.diagonal_spatial or k_k.diagonal_spatial:
+    raise ValueError(
+        'Scaled dot-product attention requires `diagonal_spatial == False`, '
+        'but input kernel has `diagonal_spatial == True`, hence does not '
+        'contain sufficient information. Please recompute the input kernel '
+        'with `diagonal_spatial == False`.'
+    )
+
+  if k_q.is_reversed:
+    k_q = k_q.reverse()
+  if k_k.is_reversed:
+    k_k = k_k.reverse()
+  if k_v.is_reversed:
+    k_v = k_v.reverse()
+
+  diag_b = k_v.diagonal_batch
+  x1_is_x2 = bool(k_v.x1_is_x2 and k_q.x1_is_x2 and k_k.x1_is_x2)
+  b_ndim_cov = 1 if diag_b else 2
+
+  extra_q = getattr(k_q, '_extra_channel_axes', ())
+  extra_v = getattr(k_v, '_extra_channel_axes', ())
+  q_spatial_1, _ = _shape_and_axes(k_q.shape1, (k_q.batch_axis, k_q.channel_axis, *extra_q))
+  q_spatial_2, _ = _shape_and_axes(k_q.shape2, (k_q.batch_axis, k_q.channel_axis, *extra_q))
+
+  B1 = k_q.shape1[k_q.batch_axis]
+  B2 = k_q.shape2[k_q.batch_axis]
+
+  def _flat_spatial(mat: Optional[torch.Tensor], b_ndim: int) -> Optional[torch.Tensor]:
+    if mat is None:
+      return None
+    return utils.make_2d(mat, b_ndim)
+
+  def _unflat_spatial(mat: Optional[torch.Tensor], b_ndim: int, s_a: tuple[int, ...], s_b: tuple[int, ...]) -> Optional[torch.Tensor]:
+    if mat is None:
+      return None
+    if len(s_a) == 1 and len(s_b) == 1:
+      return mat
+    unpacked = mat.reshape(mat.shape[:b_ndim] + s_a + s_b)
+    return utils.zip_axes(unpacked, b_ndim)
+
+  def _batch_diag(c: torch.Tensor) -> torch.Tensor:
+    if diag_b:
+      return c
+    return torch.movedim(torch.diagonal(c, offset=0, dim1=0, dim2=1), -1, 0)
+
+  c1_q = _batch_diag(_flat_spatial(k_q.cov1, b_ndim_cov))
+  c1_k = _batch_diag(_flat_spatial(k_k.cov1, b_ndim_cov))
+  c1_v_raw = _flat_spatial(k_v.cov1, b_ndim_cov)
+
+  nngp_q = _flat_spatial(k_q.nngp, 2)
+  nngp_k = _flat_spatial(k_k.nngp, 2)
+  nngp_v = _flat_spatial(k_v.nngp, 2)
+
+  ntk_q = _flat_spatial(k_q.ntk, 2)
+  ntk_k = _flat_spatial(k_k.ntk, 2)
+  ntk_v = _flat_spatial(k_v.ntk, 2)
+
+  T1_q, T1_k = c1_q.shape[-1], c1_k.shape[-1]
+  T2_q, T2_k = nngp_q.shape[-1], nngp_k.shape[-1]
+  device = nngp_v.device
+  dtype = nngp_v.dtype
+
+  bias1 = _build_causal_logit_bias(T1_q, T1_k, device, dtype) if is_causal else None
+  if logit_bias1 is not None:
+    lb1 = logit_bias1.to(device=device, dtype=dtype)
+    bias1 = lb1 if bias1 is None else (bias1 + lb1)
+
+  if not x1_is_x2:
+    c2_q = _batch_diag(_flat_spatial(k_q.cov2, b_ndim_cov))
+    c2_k = _batch_diag(_flat_spatial(k_k.cov2, b_ndim_cov))
+    c2_v_raw = _flat_spatial(k_v.cov2, b_ndim_cov)
+    bias2 = _build_causal_logit_bias(T2_q, T2_k, device, dtype) if is_causal else None
+    if logit_bias2 is not None:
+      lb2 = logit_bias2.to(device=device, dtype=dtype)
+      bias2 = lb2 if bias2 is None else (bias2 + lb2)
+  else:
+    c2_q, c2_k, c2_v_raw, bias2 = c1_q, c1_k, c1_v_raw, bias1
+
+  mode = softmax_mode.lower()
+  if mode == 'closed_form':
+    raise NotImplementedError(
+        'No exact closed-form expression exists for square-root scaled softmax '
+        'attention; use `softmax_mode="mc"` (default) or `softmax_mode="mean_field"`.'
+    )
+
+  if mode == 'mean_field':
+    # Deterministic zero-sampling approximation using damped covariance logits
+    def _mf_weights(cq, ck, b_mask):
+      dq = torch.diagonal(cq, dim1=-2, dim2=-1).unsqueeze(-1)
+      dk = torch.diagonal(ck, dim1=-2, dim2=-1).unsqueeze(-2)
+      denom = torch.sqrt(1.0 + scale_factor_sq * torch.clamp(dq * dk, min=0.0))
+      logits = (math.sqrt(max(scale_factor_sq, 0.0)) * cq) / denom if T1_q == T1_k else torch.zeros((cq.shape[0], cq.shape[-1], ck.shape[-1]), device=device, dtype=dtype)
+      if b_mask is not None:
+        logits = logits + b_mask
+      return torch.softmax(logits, dim=-1).unsqueeze(0)  # (1, B, T_q, T_k)
+
+    A1_marg = _mf_weights(c1_q.detach(), c1_k.detach(), bias1)
+    A2_marg = A1_marg if x1_is_x2 else _mf_weights(c2_q.detach(), c2_k.detach(), bias2)
+    A1_pair = A1_marg.unsqueeze(2)  # (1, B1, 1, T1_q, T1_k)
+    A2_pair = A2_marg.unsqueeze(1)  # (1, 1, B2, T2_q, T2_k)
+  else:
+    # Monte Carlo / Gaussian logit expectation with antithetic variance reduction
+    d_sim = min(max(int(d_head), 16), 128)
+    M_half = max(int(n_mc_samples) // 2, 8)
+    M = 2 * M_half
+    gen_q = torch.Generator(device='cpu')
+    gen_q.manual_seed(seed)
+    gen_k = torch.Generator(device='cpu')
+    gen_k.manual_seed(seed + 10007)
+    logit_scale = math.sqrt(max(scale_factor_sq, 0.0) / float(d_sim))
+
+    if x1_is_x2:
+      # Order tokens as `(T, B)` so Cholesky factor `L_Q[:t*B, :t*B]` is strictly causal in `t`!
+      N_q = T1_q * B1
+      N_k = T1_k * B1
+      Sigma_Q = nngp_q.detach().permute(2, 0, 3, 1).reshape(N_q, N_q)
+      Sigma_K = nngp_k.detach().permute(2, 0, 3, 1).reshape(N_k, N_k)
+      L_Q = _psd_sqrt(Sigma_Q)
+      L_K = _psd_sqrt(Sigma_K)
+
+      # Sample `(N_q, M_half, d_sim)` with `N_q = T * B` outermost so token prefix `[:t*B]`
+      # draws the exact same `M_half` Gaussian samples regardless of total sequence length `T`!
+      zq_half = (
+          torch.randn((N_q, M_half, d_sim), generator=gen_q, dtype=torch.float32)
+          .permute(1, 0, 2)
+          .to(device=device, dtype=dtype)
+      )
+      zk_half = (
+          torch.randn((N_k, M_half, d_sim), generator=gen_k, dtype=torch.float32)
+          .permute(1, 0, 2)
+          .to(device=device, dtype=dtype)
+      )
+      # Antithetic sign flip on Q (flips S -> -S while preserving Q _|_ K!)
+      zq = torch.cat([zq_half, -zq_half], dim=0)
+      zk = torch.cat([zk_half, zk_half], dim=0)
+
+      Q_sim = torch.matmul(L_Q.unsqueeze(0), zq).reshape(M, T1_q, B1, d_sim).permute(0, 2, 1, 3)
+      K_sim = torch.matmul(L_K.unsqueeze(0), zk).reshape(M, T1_k, B1, d_sim).permute(0, 2, 1, 3)
+      S1 = logit_scale * torch.matmul(Q_sim, K_sim.transpose(-1, -2))
+      if bias1 is not None:
+        S1 = S1 + bias1
+      A1_marg = torch.softmax(S1, dim=-1)  # (M, B1, T1_q, T1_k)
+      A2_marg = A1_marg
+      A1_pair = A1_marg.unsqueeze(2)       # (M, B1, 1, T1_q, T1_k)
+      A2_pair = A2_marg.unsqueeze(1)       # (M, 1, B1, T1_q, T1_k)
+    else:
+      # Pairwise correlated 2x2 block covariance over (T1 + T2) for each (b1, b2)
+      T_sum_q = T1_q + T2_q
+      T_sum_k = T1_k + T2_k
+      top_q = torch.cat([c1_q.detach().unsqueeze(1).expand(B1, B2, T1_q, T1_q), nngp_q.detach()], dim=-1)
+      bot_q = torch.cat([nngp_q.detach().transpose(-1, -2), c2_q.detach().unsqueeze(0).expand(B1, B2, T2_q, T2_q)], dim=-1)
+      block_q = torch.cat([top_q, bot_q], dim=-2)  # (B1, B2, T_sum_q, T_sum_q)
+
+      top_k = torch.cat([c1_k.detach().unsqueeze(1).expand(B1, B2, T1_k, T1_k), nngp_k.detach()], dim=-1)
+      bot_k = torch.cat([nngp_k.detach().transpose(-1, -2), c2_k.detach().unsqueeze(0).expand(B1, B2, T2_k, T2_k)], dim=-1)
+      block_k = torch.cat([top_k, bot_k], dim=-2)  # (B1, B2, T_sum_k, T_sum_k)
+
+      L_Q = _psd_sqrt(block_q)  # (B1, B2, T_sum_q, T_sum_q)
+      L_K = _psd_sqrt(block_k)  # (B1, B2, T_sum_k, T_sum_k)
+
+      zq_half = torch.randn((M_half, 1, 1, T_sum_q, d_sim), generator=gen_q, dtype=torch.float32).to(device=device, dtype=dtype)
+      zk_half = torch.randn((M_half, 1, 1, T_sum_k, d_sim), generator=gen_k, dtype=torch.float32).to(device=device, dtype=dtype)
+      zq = torch.cat([zq_half, -zq_half], dim=0)
+      zk = torch.cat([zk_half, zk_half], dim=0)
+
+      Q_joint = torch.matmul(L_Q.unsqueeze(0), zq)  # (M, B1, B2, T_sum_q, d_sim)
+      K_joint = torch.matmul(L_K.unsqueeze(0), zk)  # (M, B1, B2, T_sum_k, d_sim)
+
+      Q1_p, Q2_p = Q_joint[..., :T1_q, :], Q_joint[..., T1_q:, :]
+      K1_p, K2_p = K_joint[..., :T1_k, :], K_joint[..., T1_k:, :]
+
+      S1_p = logit_scale * torch.matmul(Q1_p, K1_p.transpose(-1, -2))
+      S2_p = logit_scale * torch.matmul(Q2_p, K2_p.transpose(-1, -2))
+      if bias1 is not None:
+        S1_p = S1_p + bias1
+      if bias2 is not None:
+        S2_p = S2_p + bias2
+      A1_pair = torch.softmax(S1_p, dim=-1)  # (M, B1, B2, T1_q, T1_k)
+      A2_pair = torch.softmax(S2_p, dim=-1)  # (M, B1, B2, T2_q, T2_k)
+      A1_marg = A1_pair[:, :, 0, :, :]       # (M, B1, T1_q, T1_k)
+      A2_marg = A2_pair[:, 0, :, :, :]       # (M, B2, T2_q, T2_k)
+
+  def _weigh_cov_marg(A_m: torch.Tensor, c_v: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+    if c_v is None:
+      return None
+    if diag_b:
+      # A_m: (M, B, T_q, T_k), c_v: (B, T_k, T_k)
+      tmp = torch.matmul(A_m, c_v.unsqueeze(0))
+      return torch.mean(torch.matmul(tmp, A_m.transpose(-1, -2)), dim=0)
+    else:
+      # c_v: (B, B, T_k, T_k)
+      A_l = A_m.unsqueeze(2)
+      A_r = A_m.unsqueeze(1)
+      tmp = torch.matmul(A_l, c_v.unsqueeze(0))
+      return torch.mean(torch.matmul(tmp, A_r.transpose(-1, -2)), dim=0)
+
+  def _weigh_pair(mat: torch.Tensor) -> torch.Tensor:
+    tmp = torch.matmul(A1_pair, mat.unsqueeze(0))
+    return torch.mean(torch.matmul(tmp, A2_pair.transpose(-1, -2)), dim=0)
+
+  cov1_out = _weigh_cov_marg(A1_marg, c1_v_raw)
+  cov2_out = None if k_v.cov2 is None else (cov1_out if x1_is_x2 else _weigh_cov_marg(A2_marg, c2_v_raw))
+  nngp_out = nngp_v if (x1_is_x2 and not diag_b and False) else _weigh_pair(nngp_v)
+  if x1_is_x2 and not diag_b:
+    cov1_out = nngp_out
+    if cov2_out is not None:
+      cov2_out = nngp_out
+
+  has_any_ntk = (ntk_v is not None) or (ntk_q is not None) or (ntk_k is not None)
+  if not has_any_ntk:
+    ntk_out = None
+  else:
+    ntk_out = _weigh_pair(ntk_v) if ntk_v is not None else torch.zeros_like(nngp_out)
+    if scale_factor_sq != 0.0:
+      V_det = nngp_v.detach()
+      if ntk_q is not None:
+        coeff_q = scale_factor_sq * _softmax_jacobian_quad_form(A1_pair, A2_pair, V_det, nngp_k.detach())
+        ntk_out = ntk_out + ntk_q * coeff_q
+      if ntk_k is not None:
+        term_k = scale_factor_sq * _softmax_jacobian_quad_form(A1_pair, A2_pair, V_det, ntk_k)
+        ntk_out = ntk_out + nngp_q.detach() * term_k
+
+  # Output shapes: query spatial dims with value channel dims!
+  out_shape1 = list(k_q.shape1)
+  out_shape1[k_q.channel_axis] = k_v.shape1[k_v.channel_axis]
+  out_shape2 = list(k_q.shape2)
+  out_shape2[k_q.channel_axis] = k_v.shape2[k_v.channel_axis]
+
+  return Kernel(
+      cov1=_unflat_spatial(cov1_out, b_ndim_cov, q_spatial_1, q_spatial_1),
+      cov2=_unflat_spatial(cov2_out, b_ndim_cov, q_spatial_2, q_spatial_2),
+      nngp=_unflat_spatial(nngp_out, 2, q_spatial_1, q_spatial_2),
+      ntk=_unflat_spatial(ntk_out, 2, q_spatial_1, q_spatial_2),
+      x1_is_x2=x1_is_x2,
+      is_gaussian=True,
+      is_reversed=False,
+      is_input=False,
+      diagonal_batch=diag_b,
+      diagonal_spatial=False,
+      shape1=tuple(out_shape1),
+      shape2=tuple(out_shape2),
+      batch_axis=k_q.batch_axis,
+      channel_axis=k_q.channel_axis,
+      mask1=k_q.mask1,
+      mask2=k_q.mask2,
+      _extra_channel_axes=extra_q if extra_q else extra_v,
+  )
+
+
 @layer
 @supports_masking(remask_kernel=True)
 def GlobalSelfAttention(
@@ -904,6 +1491,10 @@ def GlobalSelfAttention(
     n_chan_pos_emb: Optional[int] = None,
     W_pos_emb_std: float = 1.0,
     val_pos_emb: bool = False,
+    is_causal: bool = False,
+    attn_mask: Optional[torch.Tensor] = None,
+    softmax_mode: str = 'mc',
+    n_mc_samples: int = 256,
     batch_axis: int = 0,
     channel_axis: int = 1, # in pytorch conv, channel is the second dimension, in neural-tangents, it's the last dimension
 ) -> InternalLayerMasked:
@@ -912,6 +1503,11 @@ def GlobalSelfAttention(
 
   pos_emb_type = PositionalEmbedding(pos_emb_type)
   attention_mechanism = AttentionMechanism(attention_mechanism)
+  _attn_fn = attention_mechanism.fn()
+  _is_softmax = (attention_mechanism == AttentionMechanism.SOFTMAX)
+  _is_identity = (attention_mechanism == AttentionMechanism.IDENTITY)
+  _pos_is_none = (pos_emb_type == PositionalEmbedding.NONE)
+  _pos_is_concat = (pos_emb_type == PositionalEmbedding.CONCAT)
 
   @functools.lru_cache(1)
   def get_pos_emb_L(spatial_shape):
@@ -1036,6 +1632,20 @@ def GlobalSelfAttention(
     norm = inputs.shape[-1] * n_chan_key ** (1 if linear_scaling else 0.5)
     G_mat = G_mat * (QK_std / norm)
 
+    if is_causal:
+      T_seq = G_mat.shape[-1]
+      c_mask = torch.triu(torch.ones((T_seq, T_seq), dtype=torch.bool, device=G_mat.device), diagonal=1)
+      fill_val = -float('inf') if attention_mechanism == AttentionMechanism.SOFTMAX else 0.0
+      G_mat = G_mat.masked_fill(c_mask, fill_val)
+
+    if attn_mask is not None:
+      am = attn_mask.to(device=G_mat.device)
+      if am.dtype == torch.bool:
+        fill_val = -float('inf') if attention_mechanism == AttentionMechanism.SOFTMAX else 0.0
+        G_mat = G_mat.masked_fill(am, fill_val)
+      else:
+        G_mat = G_mat + am.to(dtype=G_mat.dtype)
+
     if mask is not None:
       mask = torch.all(mask.to(torch.bool), dim=channel_axis, keepdim=True)
       mask = torch.movedim(mask, (batch_axis, channel_axis), (0, -1))
@@ -1069,12 +1679,15 @@ def GlobalSelfAttention(
             channel_axis=channel_axis,
             diagonal_spatial=Diagonal(input=Bool.NO))
   def kernel_fn(k: Kernel, **kwargs):
-    R1, R12, R2 = _get_all_pos_emb(k, pos_emb_type, pos_emb_p_norm, pos_emb_decay_fn)
+    if _pos_is_none:
+      R1, R12, R2 = None, None, None
+    else:
+      R1, R12, R2 = _get_all_pos_emb(k, pos_emb_type, pos_emb_p_norm, pos_emb_decay_fn)
 
     def _get_interpolation_coefficients():
       input_weight, pos_emb_weight = 1., W_pos_emb_std**2
 
-      if pos_emb_type == PositionalEmbedding.CONCAT:
+      if _pos_is_concat:
         n_chan_input = k.shape1[channel_axis]
         _n_chan_pos_emb = (k.shape1[channel_axis] if n_chan_pos_emb is None
                            else n_chan_pos_emb)
@@ -1095,8 +1708,7 @@ def GlobalSelfAttention(
     cov1_interp = weighted_sum(k.cov1, R1, kern_weight, pos_emb_weight)
     cov2_interp = None if k.cov2 is None else (cov1_interp if (k.cov2 is k.cov1 or k.x1_is_x2) else weighted_sum(k.cov2, R2, kern_weight, pos_emb_weight))
 
-    if val_pos_emb or (not linear_scaling and
-                       attention_mechanism == AttentionMechanism.IDENTITY):
+    if val_pos_emb or (not linear_scaling and _is_identity):
       nngp_interp = weighted_sum(k.nngp, R12, kern_weight, pos_emb_weight)
       ntk_interp = weighted_sum(k.ntk, R12, kern_weight, pos_emb_weight)
 
@@ -1115,20 +1727,48 @@ def GlobalSelfAttention(
              mask = torch.movedim(mask, tuple(range(1, mask.ndim)), tuple(range(mask.ndim -1, 0, -1)))
           mask = utils.interleave_ones(mask, 1, mask.ndim, x_first=False)
           
-          if attention_mechanism == AttentionMechanism.SOFTMAX:
+          if _is_softmax:
             mat = torch.where(mask, torch.tensor(-float('inf'), dtype=mat.dtype, device=mat.device), mat)
           else:
             mat = torch.where(mask, torch.zeros((), dtype=mat.dtype, device=mat.device), mat)
 
-        if attention_mechanism == AttentionMechanism.SOFTMAX:
+        if _is_softmax:
+          if (is_causal or attn_mask is not None) and mat.ndim == 3:
+            if is_causal:
+              T_seq = mat.shape[-1]
+              c_mask = torch.triu(torch.ones((T_seq, T_seq), dtype=torch.bool, device=mat.device), diagonal=1)
+              mat = mat.masked_fill(c_mask.unsqueeze(0), -float('inf'))
+            if attn_mask is not None:
+              am = attn_mask.to(device=mat.device)
+              if am.dtype == torch.bool:
+                mat = mat.masked_fill(am, -float('inf'))
+              else:
+                mat = mat + (am.to(dtype=mat.dtype) / max(QK_std, 1e-12))
+          if mat.ndim == 3:
+            return torch.nn.functional.softmax(QK_std * mat, dim=-1)
           axes = tuple(range(mat.ndim))
-          return attention_mechanism.fn()(QK_std * mat, axis=axes[2::2])
+          return _attn_fn(QK_std * mat, axis=axes[2::2])
         else:
-          return attention_mechanism.fn()(QK_std * mat)
+          if is_causal and mat.ndim == 3:
+            T_seq = mat.shape[-1]
+            c_mask = torch.triu(torch.ones((T_seq, T_seq), dtype=torch.bool, device=mat.device), diagonal=1)
+            mat = mat.masked_fill(c_mask.unsqueeze(0), 0.0)
+          return _attn_fn(QK_std * mat)
 
       def _weigh_kernel(mat, G1, G2=None):
         if mat is not None and mat.ndim != 0 and G1 is not None:
           G2 = G1 if G2 is None else G2
+
+          # Fast compile-friendly matmul path for 1D sequence attention (avoids opt_einsum graph breaks!)
+          if G1.ndim == 3 and G2.ndim == 3 and mat.ndim in (3, 4):
+            if mat.ndim == 3:
+              mat = torch.matmul(torch.matmul(G1, mat), G2.transpose(-1, -2))
+            else:
+              mat = torch.matmul(
+                  torch.matmul(G1.unsqueeze(1), mat),
+                  G2.transpose(-1, -2).unsqueeze(0),
+              )
+            return _affine(mat, OV_std, b_std)
 
           G1_dims = tuple(range(1, G1.ndim))
           G2_dims = tuple(range(G1.ndim, G1.ndim + G2.ndim - 1))
@@ -1184,7 +1824,7 @@ def GlobalSelfAttention(
              else:
                  ntk = ntk + 2 * (nngp - b_std**2)
 
-    elif attention_mechanism == AttentionMechanism.IDENTITY:
+    elif _is_identity:
       def dot(lhs, rhs, diagonal_batch=k.diagonal_batch):
         if lhs is None:
           return None
@@ -1222,6 +1862,45 @@ def GlobalSelfAttention(
             b_std)
       else:
         ntk = None
+    elif attention_mechanism == AttentionMechanism.SOFTMAX:
+      # Square-root (1 / sqrt(d_k)) scaling with untied Q, K
+      k_qk_src = k.replace(
+          cov1=cov1_interp,
+          cov2=cov2_interp,
+          nngp=weighted_sum(k.nngp, R12, kern_weight, pos_emb_weight),
+          ntk=weighted_sum(k.ntk, R12, kern_weight, pos_emb_weight) if k.ntk is not None else None,
+      )
+      k_v_src = k.replace(
+          cov1=cov1_interp if val_pos_emb else k.cov1,
+          cov2=cov2_interp if val_pos_emb else k.cov2,
+          nngp=nngp_interp if val_pos_emb else k.nngp,
+          ntk=ntk_interp if val_pos_emb else k.ntk,
+      )
+      k_q_proj = Linear(n_chan_key, W_std=W_query_std, b_std=None, batch_axis=batch_axis, channel_axis=channel_axis)(k_qk_src)
+      k_k_proj = Linear(n_chan_key, W_std=W_key_std, b_std=None, batch_axis=batch_axis, channel_axis=channel_axis)(k_qk_src)
+      k_v_proj = Linear(n_chan_val, W_std=W_value_std, b_std=None, batch_axis=batch_axis, channel_axis=channel_axis)(k_v_src)
+
+      lb = None
+      if attn_mask is not None:
+        if attn_mask.dtype == torch.bool:
+          lb = torch.zeros(attn_mask.shape, dtype=k.nngp.dtype, device=k.nngp.device).masked_fill(attn_mask.to(k.nngp.device), -float('inf'))
+        else:
+          lb = attn_mask.to(device=k.nngp.device, dtype=k.nngp.dtype)
+
+      k_attn = _scaled_dot_product_attention_kernel(
+          k_q_proj,
+          k_k_proj,
+          k_v_proj,
+          logit_bias1=lb,
+          logit_bias2=lb,
+          is_causal=is_causal,
+          scale_factor_sq=1.0,
+          d_head=n_chan_key,
+          softmax_mode=softmax_mode,
+          n_mc_samples=n_mc_samples,
+      )
+      k_out = Linear(n_chan_out, W_std=W_out_std, b_std=b_std, batch_axis=batch_axis, channel_axis=channel_axis)(k_attn)
+      cov1, cov2, nngp, ntk = k_out.cov1, k_out.cov2, k_out.nngp, k_out.ntk
     else:
       raise NotImplementedError(f'No known closed form expression for square '
                                 f'root scaling and {attention_mechanism} '
@@ -1663,7 +2342,14 @@ def LayerNorm(
     eps: float = 1e-12,
     batch_axis: int = 0,
     channel_axis: int = 1, # in pytorch conv, channel is the second dimension, in neural-tangents, it's the last dimension
+    W_std: float = 1.0,
+    b_std: Optional[float] = None,
+    parameterization: str = 'ntk',
+    has_trainable_weight: bool = False,
+    has_trainable_bias: bool = False,
 ) -> InternalLayer:
+  parameterization = parameterization.lower()
+
   def init_fn(rng, input_shape):
     return input_shape, ()
 
@@ -1671,7 +2357,12 @@ def LayerNorm(
     _axis = utils.canonicalize_axis(axis, inputs)
     mean, var = req.mean_and_var(inputs, _axis, keepdims=True, mask=mask,
                              get_var=True)
-    return (inputs - mean) / torch.sqrt(eps + var)
+    out = (inputs - mean) / torch.sqrt(eps + var)
+    if W_std != 1.0:
+      out = out * W_std
+    if b_std is not None and b_std != 0.0:
+      out = out + b_std
+    return out
 
   @requires(batch_axis=batch_axis, channel_axis=channel_axis)
   def kernel_fn(k: Kernel, **kwargs):
@@ -1694,9 +2385,13 @@ def LayerNorm(
                        f'got axis={_axis}.')
 
     _axis.remove(_channel_axis)
+    extra_c = tuple(ax % ndim for ax in k._extra_channel_axes)
+    for ec in extra_c:
+      if ec in _axis:
+        _axis.remove(ec)
 
     spatial_axes = tuple(i for i in range(len(k.shape1))
-                         if i not in (_channel_axis, batch_axis))
+                         if i not in (_channel_axis, _batch_axis, *extra_c))
 
     # Batch axis
     if _batch_axis in _axis:
@@ -1736,15 +2431,64 @@ def LayerNorm(
         mask2=prepare_mask(k.mask2),
         )
 
-    nngp = nngp / torch.sqrt(prod12)
+    nngp_norm = nngp / torch.sqrt(prod12)
+    cov1_norm = cov1 / torch.sqrt(prod11)
+    cov2_norm = None if cov2 is None else (cov1_norm if (cov2 is cov1 or k.x1_is_x2) else cov2 / torch.sqrt(prod22))
 
     if ntk is not None:
-      ntk = ntk / torch.sqrt(prod12)
+      ntk_norm = ntk / torch.sqrt(prod12)
+      ntk_out = ntk_norm if W_std == 1.0 else ((W_std ** 2) * ntk_norm)
+      if parameterization == 'standard':
+        if has_trainable_weight:
+          ntk_out = ntk_out + nngp_norm
+        if has_trainable_bias:
+          ntk_out = ntk_out + 1.0
+      ntk = ntk_out
 
-    cov1 = cov1 / torch.sqrt(prod11)
-    if cov2 is not None:
-      cov2 = cov1 if (cov2 is cov1 or k.x1_is_x2) else cov2 / torch.sqrt(prod22)
+    cov1 = _affine(cov1_norm, W_std, b_std)
+    nngp = _affine(nngp_norm, W_std, b_std)
+    cov2 = None if cov2_norm is None else (cov1 if (cov2 is cov1 or k.x1_is_x2) else _affine(cov2_norm, W_std, b_std))
 
     return k.replace(cov1=cov1, nngp=nngp, cov2=cov2, ntk=ntk)
+
+  return init_fn, apply_fn, kernel_fn
+
+
+@layer
+@supports_masking(remask_kernel=True)
+def RMSNorm(
+    axis: Axes = -1,
+    eps: float = 1e-6,
+    batch_axis: int = 0,
+    channel_axis: int = -1,
+    W_std: float = 1.0,
+    parameterization: str = 'ntk',
+    has_trainable_weight: bool = False,
+) -> InternalLayer:
+  """Root Mean Square Layer Normalization (`inputs * rsqrt(mean(inputs^2) + eps)`)."""
+  ln_mod = LayerNorm(
+      axis=axis,
+      eps=eps,
+      batch_axis=batch_axis,
+      channel_axis=channel_axis,
+      W_std=W_std,
+      b_std=None,
+      parameterization=parameterization,
+      has_trainable_weight=has_trainable_weight,
+      has_trainable_bias=False,
+  )
+
+  def init_fn(rng, input_shape):
+    return input_shape, ()
+
+  def apply_fn(params, inputs, mask=None, **kwargs):
+    _axis = utils.canonicalize_axis(axis, inputs)
+    ms, _ = req.mean_and_var(inputs ** 2, _axis, keepdims=True, mask=mask, get_var=False)
+    out = inputs * torch.rsqrt(eps + ms)
+    return out * W_std if W_std != 1.0 else out
+
+  @requires(batch_axis=batch_axis, channel_axis=channel_axis)
+  def kernel_fn(k: Kernel, **kwargs):
+    return ln_mod.kernel_fn(k, **kwargs)
 
   return init_fn, apply_fn, kernel_fn

@@ -16,7 +16,7 @@ import functools
 import operator as op
 import operator
 import numpy as np
-from typing import Callable, Optional, Sequence
+from typing import Callable, Optional, Sequence, Union
 import warnings
 
 import torch
@@ -494,9 +494,11 @@ def Gabor() -> InternalLayer:
 
 @layer
 @supports_masking(remask_kernel=False)
-def GeLU(approximate: bool = False) -> InternalLayer:
+def GeLU(approximate: Union[bool, str] = False) -> InternalLayer:
+  is_approx = approximate if isinstance(approximate, bool) else (str(approximate).lower() == 'tanh')
+
   def fn(x):
-    return torch.nn.functional.gelu(x, approximate='tanh' if approximate else 'none')
+    return torch.nn.functional.gelu(x, approximate='tanh' if is_approx else 'none')
 
   def kernel_fn(k: Kernel) -> Kernel:
     cov1, nngp, cov2, ntk = k.cov1, k.nngp, k.cov2, k.ntk
@@ -889,3 +891,124 @@ def Monomial(degree: int) -> InternalLayer:
     return k
 
   return _elementwise(fn, f'{degree}-monomial', kernel_fn)
+
+
+_GH_CACHE: dict[tuple[int, str, str], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_gauss_hermite_nodes_weights(order: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+  key = (order, str(device), str(dtype))
+  cached = _GH_CACHE.get(key)
+  if cached is not None and cached[0].device == device and cached[0].dtype == dtype:
+    return cached
+  x_gh, w_gh = np.polynomial.hermite.hermgauss(order)
+  nodes = torch.tensor(x_gh * math.sqrt(2.0), device=device, dtype=dtype)
+  weights = torch.tensor(w_gh / math.pi ** 0.5, device=device, dtype=dtype)
+  _GH_CACHE[key] = (nodes, weights)
+  return nodes, weights
+
+
+def _quadrature_elementwise_kernel(
+    k: Kernel,
+    fn: Callable[[torch.Tensor], torch.Tensor],
+    dfn: Callable[[torch.Tensor], torch.Tensor],
+    order: int = 17,
+) -> Kernel:
+  cov1, nngp, cov2, ntk = k.cov1, k.nngp, k.cov2, k.ntk
+  nodes, weights = _get_gauss_hermite_nodes_weights(order, nngp.device, nngp.dtype)
+
+  var1 = get_diagonal(cov1, k.diagonal_batch, k.diagonal_spatial)
+  var2 = var1 if (cov2 is None or cov2 is cov1) else get_diagonal(cov2, k.diagonal_batch, k.diagonal_spatial)
+
+  end_axis = 1 if k.diagonal_spatial else var1.ndim
+  start_axis = 1 if k.diagonal_batch else 0
+
+  s1_12 = _sqrt(utils.interleave_ones(var1, 0, end_axis, True))
+  s2_12 = _sqrt(utils.interleave_ones(var2, 0, end_axis, False))
+
+  def eval_2d(c_xy, s_x, s_y, need_dot: bool):
+    denom = torch.clamp(s_x * s_y, min=1e-12)
+    rho = torch.clamp(c_xy / denom, -1.0, 1.0)
+    one_minus_rho2 = _sqrt(torch.clamp(1.0 - rho ** 2, min=0.0))
+
+    # Broadcast shapes: (..., Q_u, Q_v)
+    u = nodes.view(*((1,) * c_xy.ndim), order, 1)
+    v = nodes.view(*((1,) * c_xy.ndim), 1, order)
+    wu = weights.view(*((1,) * c_xy.ndim), order, 1)
+    wv = weights.view(*((1,) * c_xy.ndim), 1, order)
+    w2d = wu * wv
+
+    z1 = s_x.unsqueeze(-1).unsqueeze(-1) * u
+    z2 = s_y.unsqueeze(-1).unsqueeze(-1) * (rho.unsqueeze(-1).unsqueeze(-1) * u + one_minus_rho2.unsqueeze(-1).unsqueeze(-1) * v)
+
+    f1 = fn(z1)
+    f2 = fn(z2)
+    nngp_new = torch.sum(w2d * f1 * f2, dim=(-2, -1))
+    if not need_dot:
+      return nngp_new, None
+    df1 = dfn(z1)
+    df2 = dfn(z2)
+    dot_sig = torch.sum(w2d * df1 * df2, dim=(-2, -1))
+    return nngp_new, dot_sig
+
+  def eval_1d_diag(c_xx):
+    s = _sqrt(torch.clamp(c_xx, min=0.0))
+    u = nodes.view(*((1,) * c_xx.ndim), order)
+    w = weights.view(*((1,) * c_xx.ndim), order)
+    fz = fn(s.unsqueeze(-1) * u)
+    return torch.sum(w * fz * fz, dim=-1)
+
+  nngp_out, dot_sig = eval_2d(nngp, s1_12, s2_12, ntk is not None)
+  ntk_out = (ntk * dot_sig) if ntk is not None else None
+
+  if k.diagonal_batch and k.diagonal_spatial:
+    cov1_out = eval_1d_diag(cov1)
+    cov2_out = None if cov2 is None else (cov1_out if (cov2 is cov1 or k.x1_is_x2) else eval_1d_diag(cov2))
+  else:
+    s1_11 = _sqrt(utils.interleave_ones(var1, start_axis, end_axis, True))
+    s2_11 = _sqrt(utils.interleave_ones(var1, start_axis, end_axis, False))
+    cov1_out, _ = eval_2d(cov1, s1_11, s2_11, False)
+    if cov2 is None:
+      cov2_out = None
+    elif cov2 is cov1 or k.x1_is_x2:
+      cov2_out = cov1_out
+    else:
+      s1_22 = _sqrt(utils.interleave_ones(var2, start_axis, end_axis, True))
+      s2_22 = _sqrt(utils.interleave_ones(var2, start_axis, end_axis, False))
+      cov2_out, _ = eval_2d(cov2, s1_22, s2_22, False)
+
+  return k.replace(cov1=cov1_out, nngp=nngp_out, cov2=cov2_out, ntk=ntk_out)
+
+
+@layer
+@supports_masking(remask_kernel=False)
+def SiLU() -> InternalLayer:
+  """SiLU / Swish nonlinearity `x * sigmoid(x)`."""
+  def fn(x):
+    return torch.nn.functional.silu(x)
+
+  def dfn(x):
+    s = torch.sigmoid(x)
+    return s * (1.0 + x * (1.0 - s))
+
+  def kernel_fn(k: Kernel) -> Kernel:
+    return _quadrature_elementwise_kernel(k, fn, dfn, order=17)
+
+  return _elementwise(fn, 'SiLU', kernel_fn)
+
+
+@layer
+@supports_masking(remask_kernel=False)
+def Tanh() -> InternalLayer:
+  """Hyperbolic tangent nonlinearity `tanh(x)`."""
+  def fn(x):
+    return torch.tanh(x)
+
+  def dfn(x):
+    t = torch.tanh(x)
+    return 1.0 - t * t
+
+  def kernel_fn(k: Kernel) -> Kernel:
+    return _quadrature_elementwise_kernel(k, fn, dfn, order=17)
+
+  return _elementwise(fn, 'Tanh', kernel_fn)

@@ -1,16 +1,15 @@
+import os
+os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'false'  # Prevents JAX from preallocating memory, which can cause OOM errors
+
 import jax
 jax.config.update("jax_enable_x64", True)
 import unittest
 import numpy as np
 import torch
 import jax.numpy as jnp
-import jax.numpy as jnp
 from jax import random as jax_random
 import neural_tangents.stax as jax_stax
 from torchtangents import stax as tt_stax
-
-import os
-os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'false' # Prevents JAX from preallocating memory, which can causes some OOM errors
 
 def assert_trees_allclose(jax_out, tt_out, rtol=1e-5, atol=1e-7, verbose=False):
     if verbose:
