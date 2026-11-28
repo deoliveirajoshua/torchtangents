@@ -9,6 +9,8 @@
   <a href="https://github.com/deoliveirajoshua/torchtangents/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License" /></a>
 </p>
 
+> **News:** `torchtangents` has been accepted for presentation at the **NeurIPS 2026 Workshop on Optimization for Machine Learning (OPT 2026)**!
+
 **TorchTangents** (`torchtangents`) is a **PyTorch-native** port of Google's JAX-native [Neural Tangents](https://github.com/google/neural-tangents) library. It lets you build, lift, and analyze deep neural networks in standard PyTorch while extracting their exact infinite-width **Neural Network Gaussian Process (NNGP)** and **Neural Tangent Kernel (NTK)** in closed form.
 
 > Novak et al., **"Fast and Easy Infinite Neural Networks in Python"** (ICLR 2020) introduced the original Neural Tangents library for JAX. With the original JAX repository archived in May 2025, `torchtangents` brings this mathematical framework natively in the PyTorch ecosystem.
