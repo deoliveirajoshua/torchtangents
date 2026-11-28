@@ -292,7 +292,7 @@ If you use `torchtangents` in your research, please cite our NeurIPS 2026 OPT Wo
 
 ```bibtex
 @inproceedings{deoliveira2026torchtangents,
-  title={torchtangents: Neural Tangent Kernels in PyTorch},
+  title={TorchTangents: An Accessible Bridge for Architecture-Preconditioned Optimizers},
   author={DeOliveira, Joshua and Rundensteiner, Elke},
   booktitle={NeurIPS 2026 Workshop on Optimization for Machine Learning (OPT)},
   year={2026}
