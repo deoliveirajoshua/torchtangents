@@ -18,11 +18,8 @@
   <a href="#installation">Installation</a> |
   <a href="#30-second-quickstart">Quickstart</a> |
   <a href="#package-architecture">Architecture</a> |
-  <a href="#core-usage-recipes">Recipes</a> |
+  <a href="#core-usage-recipes">Examples</a> |
   <a href="#performance">Performance</a> |
-  <a href="examples/">Examples</a> |
-  <a href="DEVELOPER_INSTALL.md">Dev Guide</a> |
-  <a href="#citation">Citation</a>
 </p>
 
 **TorchTangents** (`torchtangents`) is a **PyTorch-native** library for exact infinite-width NNGP and NTK computation. Designed as an actively maintained PyTorch successor to Google's archived JAX [neural-tangents](https://github.com/google/neural-tangents), it lifts standard `torch.nn.Module` networks into closed-form, autograd-compatible kernels without architectural rewrites. `torchtangents` delivers fast eager-mode or compiled evaluation of NTK-driven signals.
