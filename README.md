@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/deoliveirajoshua/torchtangents/main/imgs/logo_dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/deoliveirajoshua/torchtangents/main/imgs/logo_light.svg">
-    <img alt="TorchTangents: Neural Tangent Kernels in PyTorch" src="https://raw.githubusercontent.com/deoliveirajoshua/torchtangents/main/imgs/logo_light.svg" width="420">
+    <img alt="TorchTangents: Neural Tangent Kernels in PyTorch" src="https://raw.githubusercontent.com/deoliveirajoshua/torchtangents/main/imgs/logo_light.svg" width="600">
   </picture>
 </p>
 <p align="center">
