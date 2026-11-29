@@ -1,7 +1,10 @@
 <p align="center">
-<img src="https://raw.githubusercontent.com/deoliveirajoshua/torchtangents/main/imgs/logo.png?raw=true" width="700" alt="TorchTangents" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/deoliveirajoshua/torchtangents/main/imgs/logo_dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/deoliveirajoshua/torchtangents/main/imgs/logo_light.svg">
+    <img alt="TorchTangents: Neural Tangent Kernels in PyTorch" src="https://raw.githubusercontent.com/deoliveirajoshua/torchtangents/main/imgs/logo_light.svg" width="420">
+  </picture>
 </p>
-
 <p align="center">
   <a href="https://pypi.org/project/torchtangents/"><img src="https://img.shields.io/pypi/v/torchtangents.svg?logo=pypi" alt="PyPI version" /></a>
   <a href="https://pypi.org/project/torchtangents/"><img src="https://img.shields.io/pypi/pyversions/torchtangents.svg?logo=python" alt="Python Versions" /></a>
