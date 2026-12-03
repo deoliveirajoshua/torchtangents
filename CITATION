@@ -1,6 +1,7 @@
-@software{torchtangents2025,
-  title        = {torchtangents: Infinite-width neural networks and NTKs in PyTorch},
-  author       = {Joshua DeOliveira},
-  year         = {2026},
-  url          = {https://github.com/deoliveirajoshua/torchtangents}
+@inproceedings{deoliveira2026torchtangents,
+  title={{TorchTangents}: An Accessible Bridge for Architecture-Preconditioned Optimizers},
+  author={DeOliveira, Joshua and Rundensteiner, Elke},
+  booktitle={{NeurIPS} 2026 Workshop on Optimization for Machine Learning ({OPT})},
+  year={2026},
+  url={https://arxiv.org/abs/2612.03000}
 }
