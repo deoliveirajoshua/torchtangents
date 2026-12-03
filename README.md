@@ -6,6 +6,7 @@
   </picture>
 </p>
 <p align="center">
+  <a href="https://arxiv.org/abs/2612.03000"><img src="https://img.shields.io/badge/arXiv-2612.03000-b31b1b.svg?logo=arxiv&logoColor=white" alt="arXiv" /></a>
   <a href="https://pypi.org/project/torchtangents/"><img src="https://img.shields.io/pypi/v/torchtangents.svg?logo=pypi" alt="PyPI version" /></a>
   <a href="https://pypi.org/project/torchtangents/"><img src="https://img.shields.io/pypi/pyversions/torchtangents.svg?logo=python" alt="Python Versions" /></a>
   <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/PyTorch-2.2+-ee4c2c.svg?logo=pytorch" alt="PyTorch 2.2+" /></a>
@@ -13,6 +14,8 @@
 </p>
 
 > **News:** Accepted for presentation at the **NeurIPS 2026 Workshop on Optimization for Machine Learning (OPT 2026)** — [*TorchTangents: An Accessible Bridge for Architecture-Preconditioned Optimizers*](https://neurips.cc/virtual/2026/161547) ([OpenReview](https://openreview.net/group?id=NeurIPS.cc/2026/Workshop/OPT)).
+
+[arXiv Version](https://arxiv.org/pdf/2612.03000)
 
 <p align="left">
   <a href="#installation">Installation</a> |
