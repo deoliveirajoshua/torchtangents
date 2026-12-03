@@ -15,7 +15,7 @@
 
 > **News:** Accepted for presentation at the **NeurIPS 2026 Workshop on Optimization for Machine Learning (OPT 2026)** — [*TorchTangents: An Accessible Bridge for Architecture-Preconditioned Optimizers*](https://neurips.cc/virtual/2026/161547) ([OpenReview](https://openreview.net/group?id=NeurIPS.cc/2026/Workshop/OPT)).
 
-[arXiv Version](https://arxiv.org/pdf/2612.03000)
+[arXiv Version](https://arxiv.org/abs/2612.03000)
 
 <p align="left">
   <a href="#installation">Installation</a> |
@@ -306,10 +306,11 @@ If you use `torchtangents` in your research, please cite our NeurIPS 2026 OPT Wo
 
 ```bibtex
 @inproceedings{deoliveira2026torchtangents,
-  title={TorchTangents: An Accessible Bridge for Architecture-Preconditioned Optimizers},
+  title={{TorchTangents}: An Accessible Bridge for Architecture-Preconditioned Optimizers},
   author={DeOliveira, Joshua and Rundensteiner, Elke},
-  booktitle={NeurIPS 2026 Workshop on Optimization for Machine Learning (OPT)},
-  year={2026}
+  booktitle={{NeurIPS} 2026 Workshop on Optimization for Machine Learning ({OPT})},
+  year={2026},
+  url={https://arxiv.org/abs/2612.03000}
 }
 ```
 
