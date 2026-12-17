@@ -11,6 +11,7 @@
   <a href="https://pypi.org/project/torchtangents/"><img src="https://img.shields.io/pypi/pyversions/torchtangents.svg?logo=python" alt="Python Versions" /></a>
   <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/PyTorch-2.2+-ee4c2c.svg?logo=pytorch" alt="PyTorch 2.2+" /></a>
   <a href="https://github.com/deoliveirajoshua/torchtangents/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License" /></a>
+  <a href="https://app.codspeed.io/deoliveirajoshua/torchtangents?utm_source=badge"><img src="https://img.shields.io/endpoint?url=https://codspeed.io/badge.json" alt="CodSpeed"/></a>
 </p>
 
 > **News:** Accepted for presentation at the **NeurIPS 2026 Workshop on Optimization for Machine Learning (OPT 2026)** — [*TorchTangents: An Accessible Bridge for Architecture-Preconditioned Optimizers*](https://neurips.cc/virtual/2026/161547) ([OpenReview](https://openreview.net/group?id=NeurIPS.cc/2026/Workshop/OPT)).

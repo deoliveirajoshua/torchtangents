@@ -48,16 +48,20 @@ setup(
         ],
         "benchmark": [
             "tqdm>=4.60.0",
+            "pytest>=7.0",
+            "pytest-codspeed>=5.1",
         ],
         "dev": [
             "pytest>=7.0",
             "pytest-cov>=4.0",
             "tqdm>=4.60.0",
+            "pytest-codspeed>=5.1",
         ],
         "all": [
             "pytest>=7.0",
             "pytest-cov>=4.0",
             "tqdm>=4.60.0",
+            "pytest-codspeed>=5.1",
             "numpy<2",
             "optree",
             "jax[cuda12]==0.4.27",
