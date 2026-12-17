@@ -102,3 +102,13 @@ python benchmark.py --model cnn -n 5 --skip_cpu
 python benchmark.py --model resnet -n 3 --skip_cpu
 ```
 
+## Continuous Benchmarks with CodSpeed
+
+`tests/benchmarks/` holds `pytest-codspeed` benchmarks for the CPU hot paths: infinite-width NNGP/NTK evaluation (MLP, CNN, WideResNet, Transformer), `tt.nn` kernels, lifting vanilla models, empirical NTK, and closed-form prediction. The `CodSpeed` GitHub Actions workflow runs them on every pull request and on `main`, and reports performance changes on the pull request.
+
+To run them locally:
+
+```bash
+pip install -e ".[benchmark]"
+pytest tests/benchmarks --codspeed
+```
